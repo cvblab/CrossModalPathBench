@@ -2,14 +2,14 @@ import os
 import hashlib
 import numpy as np
 import cv2
-import openslide
 import pyvips
 from typing import Iterable, Tuple
+
 
 def check_md5(path: str, target_md5: str) -> bool:
     """
     Checks if the file's md5 corresponds to the correct md5 (target)
-    
+
     :param path: Path to the WSI (must be absolute path)
     :param target_md5: MD5 Checksum to compare to (the correct one)
     :type path: str
@@ -19,20 +19,26 @@ def check_md5(path: str, target_md5: str) -> bool:
     """
 
     # Check args
-    if not isinstance(path, str): raise TypeError(f"argument 'path' must be of type 'str', found {type(path)}")
-    if not isinstance(target_md5, str): raise TypeError(f"argument 'target_md5' must be of type 'str', found {type(target_md5)}")
+    if not isinstance(path, str):
+        raise TypeError(f"argument 'path' must be of type 'str', found {type(path)}")
+    if not isinstance(target_md5, str):
+        raise TypeError(
+            f"argument 'target_md5' must be of type 'str', found {type(target_md5)}"
+        )
 
     # In case we forgot to put '.svs' at end
-    if not path.endswith('.svs'):
-        path += '.svs'
+    if not path.endswith(".svs"):
+        path += ".svs"
 
-    if not os.path.exists(path): raise ValueError(f"{path} file not found.")
+    if not os.path.exists(path):
+        raise ValueError(f"{path} file not found.")
 
     # Compute MD5
     with open(path, "rb") as f:
         computed_md5 = hashlib.file_digest(f, "md5").hexdigest()
-        
+
     return computed_md5 == target_md5
+
 
 # openslide.OpenSlide.detect_format('img.tif') is None
 def repair_tif(file_path: str, dest_path: str = None) -> None:
@@ -50,19 +56,20 @@ def repair_tif(file_path: str, dest_path: str = None) -> None:
     img = pyvips.Image.new_from_file(file_path)
     img.tiffsave(
         file_path if dest_path is None else dest_path,
-        tile = True,
-        pyramid = True,
-        compression = 'deflate',
-        bigtiff = True if img.width * img.height * img.bands * 4 > 4 else False
+        tile=True,
+        pyramid=True,
+        compression="deflate",
+        bigtiff=True if img.width * img.height * img.bands * 4 > 4 else False,
     )
 
     return
+
 
 # Taken from CLAM and optimized
 def isWhitePatch(patch: np.ndarray, white_threshold: int = 15) -> bool:
     """
     Checks if the given patch is a white patch.
-    
+
     :param patch: The patch as a array
     :param white_threshold: Saturation threshold from which to consider that is a white patch (default 15)
     :type patch: np.ndarray
@@ -71,23 +78,27 @@ def isWhitePatch(patch: np.ndarray, white_threshold: int = 15) -> bool:
     # Convert to HSV on the fly and compute mean color
     return np.mean(cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)) < white_threshold
 
+
 # Taken from CLAM and optimized
 def isBlackPatch(patch, black_threshold: int = 50) -> bool:
     """
     Checks if the given patch is a black patch.
-    
+
     :param patch: The patch as a array
     :param black_threshold: Mean RGB Color threshold from which if the mean color is less, we consider it is a black patch(default 50)
     :type patch: np.ndarray
     :type black_threshold: int
     """
-    return np.all(np.mean(patch, axis = (0,1)) < black_threshold)
+    return np.all(np.mean(patch, axis=(0, 1)) < black_threshold)
+
 
 # Taken from CLAM and optimized
-def check_in_holes(holes: Iterable[np.ndarray], point: Tuple[int, int], patch_size: int) -> bool:
+def check_in_holes(
+    holes: Iterable[np.ndarray], point: Tuple[int, int], patch_size: int
+) -> bool:
     """
     Checks if the point is inside a hole in the WSI.
-    
+
     :param holes: Holes obtained via cv2
     :type holes: Iterable[np.ndarray]
     :param point: The point to check
@@ -98,15 +109,21 @@ def check_in_holes(holes: Iterable[np.ndarray], point: Tuple[int, int], patch_si
     :rtype: bool
     """
     for hole in holes:
-        if cv2.pointPolygonTest(hole, (point[0] + patch_size / 2, point[1] + patch_size/2), False) > 0:
+        if (
+            cv2.pointPolygonTest(
+                hole, (point[0] + patch_size / 2, point[1] + patch_size / 2), False
+            )
+            > 0
+        ):
             return True
     return False
+
 
 # Taken from CLAM and optimized (isInContourV3_Easy)
 def check_contour(contour: np.ndarray, point: np.ndarray, patch_size: int) -> bool:
     """
     Checks if a point is inside the given contour
-    
+
     :param contour: The contour
     :type contour: np.ndarray
     :param point: Description
@@ -124,12 +141,13 @@ def check_contour(contour: np.ndarray, point: np.ndarray, patch_size: int) -> bo
         (center[0] - shift, center[1] - shift),
         (center[0] + shift, center[1] + shift),
         (center[0] + shift, center[1] - shift),
-        (center[0] - shift, center[1] + shift)
+        (center[0] - shift, center[1] + shift),
     ]
 
     for point in points:
-        if cv2.pointPolygonTest(contour, tuple(np.array(point).astype(float)), False) >= 0:
+        if (
+            cv2.pointPolygonTest(contour, tuple(np.array(point).astype(float)), False)
+            >= 0
+        ):
             return True
     return False
-
-

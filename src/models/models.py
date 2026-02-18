@@ -11,10 +11,11 @@ from torch.nn import Sequential
 from torch.cuda import is_available as cuda_available
 from transformers import AutoModel, AutoTokenizer
 
+
 def get_vision_encoder_from(model_name: str, use_cuda: bool = True) -> AutoModel:
     """
     Returns only the vision encoder part of a given model
-    
+
     :param model_name: The model name. Available ['keep']
     :type model_name: str
     :param to_cuda: Whether to put the model and tokenizer in cuda
@@ -23,13 +24,17 @@ def get_vision_encoder_from(model_name: str, use_cuda: bool = True) -> AutoModel
     :rtype: AutoModel
     """
 
-    if not isinstance(model_name, str): raise TypeError(f"'model_name' must be a string, found {type(model_name)}")
-    if not isinstance(use_cuda, bool): raise TypeError(f"'to_cuda' must be a boolean, found {type(use_cuda)}")
+    if not isinstance(model_name, str):
+        raise TypeError(f"'model_name' must be a string, found {type(model_name)}")
+    if not isinstance(use_cuda, bool):
+        raise TypeError(f"'to_cuda' must be a boolean, found {type(use_cuda)}")
 
-    if model_name == 'keep':
+    if model_name == "keep":
         # Get model
-        model = AutoModel.from_pretrained(MODEL_DICT[model_name], trust_remote_code=True)
-        vision_encoder = Sequential(model.visual,  model.visual_head, KEEPNormalize())
+        model = AutoModel.from_pretrained(
+            MODEL_DICT[model_name], trust_remote_code=True
+        )
+        vision_encoder = Sequential(model.visual, model.visual_head, KEEPNormalize())
 
     if model_name == "wsi_llava":
         # No tokenizer
@@ -38,16 +43,17 @@ def get_vision_encoder_from(model_name: str, use_cuda: bool = True) -> AutoModel
 
     # Put to device
     if cuda_available() and use_cuda:
-        vision_encoder.to('cuda')
+        vision_encoder.to("cuda")
 
     # Enable evaluation in model
     vision_encoder.eval()
     return vision_encoder
 
+
 def get_text_encoder_from(model_name: str, use_cuda: bool = True) -> AutoModel:
     """
     Returns only the vision encoder part of a given model
-    
+
     :param model_name: The model name. Available ['keep']
     :type model_name: str
     :param to_cuda: Whether to put the model and tokenizer in cuda
@@ -55,26 +61,29 @@ def get_text_encoder_from(model_name: str, use_cuda: bool = True) -> AutoModel:
     :return: The vision encoder
     :rtype: AutoModel
     """
-    
-    if not isinstance(model_name, str): raise TypeError(f"'model_name' must be a string, found {type(model_name)}")
-    if not isinstance(use_cuda, bool): raise TypeError(f"'to_cuda' must be a boolean, found {type(use_cuda)}")
+
+    if not isinstance(model_name, str):
+        raise TypeError(f"'model_name' must be a string, found {type(model_name)}")
+    if not isinstance(use_cuda, bool):
+        raise TypeError(f"'to_cuda' must be a boolean, found {type(use_cuda)}")
 
     # Get model
     model = AutoModel.from_pretrained(MODEL_DICT[model_name], trust_remote_code=True)
 
-    if model_name == 'keep':
+    if model_name == "keep":
         text_encoder = model.text
 
     if cuda_available() and use_cuda:
-        text_encoder.to('cuda')
+        text_encoder.to("cuda")
 
     text_encoder.eval()
     return text_encoder
 
+
 def get_tokenizer(model_name: str) -> AutoTokenizer:
     """
     Returns tokenizer according to the model given.
-    
+
     :param model: The model name. Available ['keep']
     :type model: str
 
@@ -82,12 +91,16 @@ def get_tokenizer(model_name: str) -> AutoTokenizer:
     :rtype: tuple
     """
 
-    if not isinstance(model_name, str): raise TypeError(f"'model_name' must be a string, found {type(model_name)}")
+    if not isinstance(model_name, str):
+        raise TypeError(f"'model_name' must be a string, found {type(model_name)}")
 
     # Get tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_DICT[model_name], trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        MODEL_DICT[model_name], trust_remote_code=True
+    )
 
     return tokenizer
+
 
 def get_keep_patch_embeddings(vision_encoder, patch: Tensor) -> np.ndarray:
     """
@@ -104,6 +117,7 @@ def get_keep_patch_embeddings(vision_encoder, patch: Tensor) -> np.ndarray:
     # TODO: Load image in C x H x W directly to avoid constant transpose
     return vision_encoder(KEEP_TRANSFORMS(patch.float().unsqueeze(0))).cpu().numpy()
 
+
 def get_keep_report_embeddings(text_encoder, tokenized_report: str) -> np.ndarray:
     """
     Generates the report embedding using the KEEP model.
@@ -118,6 +132,7 @@ def get_keep_report_embeddings(text_encoder, tokenized_report: str) -> np.ndarra
 
     return text_encoder(tokenized_report).cpu().numpy()
 
+
 def get_wsi_llava_patch_embeddings(vision_encoder, patch: Tensor) -> np.ndarray:
     """
     Generates the patch embedding using the WSI-LLaVa model.
@@ -131,7 +146,12 @@ def get_wsi_llava_patch_embeddings(vision_encoder, patch: Tensor) -> np.ndarray:
     """
 
     # WSI-LLaVa needs patch to be a half (aka float16)
-    return vision_encoder(WSI_LLAVA_TRANSFORMS(patch).to(torch.float16).unsqueeze(0)).cpu().numpy()
+    return (
+        vision_encoder(WSI_LLAVA_TRANSFORMS(patch).to(torch.float16).unsqueeze(0))
+        .cpu()
+        .numpy()
+    )
+
 
 def load_wsi_llava() -> Tuple[Any, Any]:
     """
@@ -141,14 +161,15 @@ def load_wsi_llava() -> Tuple[Any, Any]:
     :rtype: Tuple[Any, Any]
     """
     tokenizer, wsi_llava, _, _ = load_pretrained_model(
-        model_path = MODEL_DICT['wsi_llava'],
-        model_base = None,
-        model_name = "wsi-llava-v1.5-7b-e1", # this is fixed, even though we are loading Lucas-yuc/wsi-llava-v1.5-7b-14
-        load_4bit = True,
-        device_map = "auto"
-    ) 
+        model_path=MODEL_DICT["wsi_llava"],
+        model_base=None,
+        model_name="wsi-llava-v1.5-7b-e1",  # this is fixed, even though we are loading Lucas-yuc/wsi-llava-v1.5-7b-14
+        load_4bit=True,
+        device_map="auto",
+    )
 
     return tokenizer, wsi_llava
+
 
 # Keep normalizes the vision features before returning the output, since we cant put a nn.functional in a Sequential
 # We declare a equivalent module to that
@@ -157,5 +178,4 @@ class KEEPNormalize(torch.nn.Module):
         super().__init__()
 
     def forward(self, x):
-        return torch.nn.functional.normalize(x, dim = -1)
-    
+        return torch.nn.functional.normalize(x, dim=-1)
