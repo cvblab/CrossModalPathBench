@@ -9,8 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
-# Pytest cache
+# Cache
 .pytest_cache
+.ruff_cache
 
 # Env files (unless specifically pushed)
 .env

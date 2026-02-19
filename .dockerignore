@@ -1,0 +1,13 @@
+# Git
+.git/
+.gitignore
+.gitattributes
+.pre-commit-config.yaml
+
+# Cache
+.ruff_cache
+.pytest_cache
+
+.env
+*.md
+LICENSE
