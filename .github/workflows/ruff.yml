@@ -1,0 +1,21 @@
+name: Commit checks
+run-name: $Running checks on {{ github.actor }} push
+on:
+  push:
+    branches:
+      - main
+jobs:
+  Ruff-checker:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Running ruff code format"
+      - uses: astral-sh/ruff-action@v3.6.1
+        with:
+          src: "./src"
+          args: "format"
+      - run: echo "Running ruff code checker and fixer"
+      - uses: astral-sh/ruff-action@v3.6.1
+        with:
+          src: "./src"
+          args: "check --fix"
+
