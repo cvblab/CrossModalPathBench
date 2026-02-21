@@ -1,14 +1,6 @@
-import sys
-from pathlib import Path
-
-
-# Adjust path
-sys.path.append(str(Path(__file__).parent.parent.parent))
-
-
-# Check there is the correct amount of embeddings and coords
-# Check if all are '.npy' format
+# TODO: Fix test
 def test_env_variables():
+
     assert True
     """pipeline_env_variable = os.environ.get("PIPELINE_STORE_PATH")
     print(pipeline_env_variable)
