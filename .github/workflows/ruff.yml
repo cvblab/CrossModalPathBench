@@ -1,7 +1,7 @@
-name: Commit checks
-run-name: Running checks on ${{ github.actor }} push
+name: Code checks
+run-name: Running code checks on ${{ github.actor }} pull request
 on:
-  push:
+  pull_request:
     branches:
       - main
 jobs:
@@ -11,14 +11,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Running ruff code check and fix
+        uses: astral-sh/ruff-action@v3
+        with:
+          src: "./src"
+          args: "check --fix"
+
       - name: Running ruff code format
         uses: astral-sh/ruff-action@v3
         with:
           src: "./src"
           args: "format"
-
-      - name: Running ruff code checker and fixer
-        uses: astral-sh/ruff-action@v3
-        with:
-          src: "./src"
-          args: "check --fix"

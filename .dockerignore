@@ -8,6 +8,9 @@
 .ruff_cache
 .pytest_cache
 
+# Other
+.python-version
+.venv
 .env
 *.md
 LICENSE
