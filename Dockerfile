@@ -2,7 +2,7 @@
 FROM nvcr.io/nvidia/pytorch:25.11-py3
 
 # Install uv
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.10.9 /uv /uvx /bin/
 
 # Set environment variables
 ENV UV_SYSTEM_PYTHON=1 \
@@ -17,18 +17,14 @@ WORKDIR /pipeline
 # Copy only dependency files first to leverage Docker caching
 COPY pyproject.toml uv.lock ./
 
-
 RUN apt update
 
-# Transfomers works with safetensors, and needs git lfs to download weights
+# Transformers works with safetensors, and needs git lfs to download weights
 RUN apt install git-lfs
 RUN git lfs install
 
 # Pyvips dependencies
-RUN apt install libvips libvips-tools libvips-dev -y
-
-# OpenSlide dependencies
-RUN apt install python3-openslide -y
+RUN apt install libvips libvips-tools libvips-dev libopenslide-dev -y
 
 # Install project dependencies
 RUN uv sync --frozen --no-install-project
@@ -39,8 +35,13 @@ RUN sed -i 's/include-system-site-packages = false/include-system-site-packages 
 # Copy code
 COPY . .
 
+# Monkey patch gigapath
+RUN cp ./monkey_patch/slide_encoder.py .venv/lib/python3.12/site-packages/gigapath/slide_encoder.py
+
 # Persistent volume for pipeline results
 VOLUME /pipeline_storage
 
 # Finally test the imports
-CMD ["/pipeline/.venv/bin/python", "-m", "pytest", "tests/test_imports.py", "-v", "-s"]
+RUN ["/pipeline/.venv/bin/python", "-m", "pytest", "tests/test_imports.py", "-v", "-s"]
+
+CMD ["uv", "run", "python", "generate_embeddings.py"]

@@ -1,9 +1,11 @@
 import os
 import hashlib
+
+from typing import Iterable, Tuple
+
 import numpy as np
 import cv2
 import pyvips
-from typing import Iterable, Tuple
 
 
 def check_md5(path: str, target_md5: str) -> bool:
@@ -151,3 +153,50 @@ def check_contour(contour: np.ndarray, point: np.ndarray, patch_size: int) -> bo
         ):
             return True
     return False
+
+
+def get_model_weight_memory(model) -> float:
+    """
+    Computes the total weight in GB in memory of a model. For Debug purposes
+
+    :param model: The model
+    :returns: The size in GB
+    """
+    return (
+        sum([param.numel() * param.element_size() for param in model.parameters()])
+        / 2**30
+    )
+
+
+def fix_state_dict(state_dict):
+    """
+    Ok so, different versions of the timm (PyTorch Image Models) library name certain parameters.
+    LayerScale parameter by KEEP is called weight and the ones is Virchow are called gamma, So I have to
+    change the name so that the state_dict can actually load without throwing an error
+    """
+
+    new_state_dict = {}
+    for key, value in state_dict.items():
+        key = key.replace(".ls1.gamma", ".ls1.weight").replace(
+            ".ls2.gamma", ".ls2.weight"
+        )
+        new_state_dict[key] = value
+
+    return new_state_dict
+
+
+def get_slide_grids(coords: np.ndarray, patch_stride: int) -> int:
+    """
+    Computes the parameter slide_ngrids for prov-gigapath so that RAM memory doesn't crash
+    :param coords: Array of pixel coordinates (shape [N,2])
+    :param patch_stride: The stride at which patches where extracted
+    """
+    # Start at 0,0
+    coords_min = coords.min(axis=0)
+    normalized_coords = coords - coords_min
+
+    # Convert pixels to grid indices
+    grid_coords = np.floor(normalized_coords / patch_stride)
+
+    # 224 if max index is smaller than 224 to stay consistent with pre-training. (CenterCrop(224))
+    return max(224, grid_coords.max().item() + 1)

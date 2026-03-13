@@ -1,24 +1,39 @@
 import os
-import sys
-from tqdm import tqdm
+from tqdm_loggable.auto import tqdm
+
 from collections.abc import Iterable
+import shutil
+import time
+import logging
+from requests.exceptions import HTTPError, ConnectionError, ConnectTimeout
+
 
 from src.data.gdc import GDCWrapper
 from src.data.load_data import load_wsi, prepare_csv
-import src.models.models as model_utils
-from src.patching.patch_extractor import PatchExtractor
 
-from config.config import MODEL_DICT
+import src.models.models as model_utils
+import src.models.forwards as model_forwards
+
+from src.patching.patch_extractor import PatchExtractor
+from config.config import MODEL_DICT, NO_TEXT_EMBEDDING, MISSING_REPORT_VALUE
+
+from src.utils.exceptions import EmptyHitList
 
 import torch
+from torch import from_numpy as torch_from_numpy
 import numpy as np
 import pandas as pd
-from openslide.lowlevel import OpenSlideUnsupportedFormatError
+
+# Clean memory
+import gc
+from torch.cuda import empty_cache as cuda_empty_cache
+
 from prometheus_client import (
     start_http_server,
     Counter,
     push_to_gateway,
     CollectorRegistry,
+    Gauge,
 )
 
 
@@ -28,11 +43,11 @@ class Pipeline:
         models_to_use: Iterable[str],
         store_path: str,
         patch_sizes: Iterable[int],
+        device: str,
         tcga_wsi_report_dataframe: str = None,
         wsi_directory: str = None,
         report_dataframe: str = None,
-        create_if_not_exists: bool = True,
-        use_cuda: bool = True,
+        batch_size: int = 32,
         enable_observability: bool = False,
         exporter_port: int = 9090,
         **kwargs,
@@ -44,115 +59,27 @@ class Pipeline:
         3.- Embeds reports given in report_dataframe (skips if None is passed).
 
         :param models_to_use: Iterable containing strings, which are the names of the models which we will use to extract embeddings.
-        :param store_path: Path to store the embeddings (recommended absolute path)
-        :param patch_sizes: Iterable of ints representing the patch_size
+        :param store_path: Path to store the embeddings (recommended absolute path). If path doesn't exist, it will create it
+        :param patch_sizes: Iterable of ints representing the patch_size.
+        :param device: Device.
         :param tcga_wsi_report_dataframe: Path to a DataFrame containing two columns: 1.- 'slide_id' which are TCGA slide ids, 2.- 'report' the associated report of the slide.
         the columns must necessarily exist, and the rest will not be used.
         :param wsi_directory: Directory where raw WSIs are stored.
         :param report_dataframe: Path to a DataFrame containing two columns: 1.- 'report_id' which is the ID of the report, the Embedder will use the ID to store the embedding, so make
         sure they are unique. 2.- 'report' The raw report text sequence. The columns must necessarily exist, and the rest will not be used.
-        :param create_if_not_exists: Whether to create store_path directory in case it doesn't exist. Discouraged to use when doing distributed pipeline
-        :param use_cuda: Whether to use cuda to generate the embeddings
-        :param enable_observability: Whether enable observability tools (Grafana)
+        :param batch_size: Batch size.
+        :param enable_observability: Whether enable observability tools (Grafana).
 
         :type models_to_use: Iterable[str]
         :type store_path: str | pathlib.PosixPath
         :type patch_sizes: Iterable[int]
+        :type device: str
         :type tcga_wsi_report_dataframe: str
         :type wsi_directory: str | pathlib.PosixPath
         :type report_dataframe: str
-        :type create_if_not_exists: bool
-        :type use_cuda: bool
+        :type batch_size: int
         :type enable_observability: bool
         """
-
-        # Check args
-        if tcga_wsi_report_dataframe is not None:
-            if not isinstance(tcga_wsi_report_dataframe, str):
-                raise TypeError(
-                    f"'tcga_wsi_report_dataframe' must be a str, got {type(tcga_wsi_report_dataframe)}"
-                )
-            if not os.path.exists(tcga_wsi_report_dataframe):
-                raise FileNotFoundError(
-                    f"{tcga_wsi_report_dataframe} path does not exist, make sure it is an absolute path"
-                )
-
-        if report_dataframe is not None:
-            if not isinstance(report_dataframe, str):
-                raise TypeError(
-                    f"'report_dataframe' must be a str, got {type(report_dataframe)}"
-                )
-            if not os.path.exists(report_dataframe):
-                raise FileNotFoundError(
-                    f"{report_dataframe} path does not exist, make sure it is an absolute path"
-                )
-
-        if wsi_directory is not None:
-            if not isinstance(wsi_directory, str):
-                raise TypeError(
-                    f"'wsi_directory' must be of type 'str', got {type(wsi_directory)}"
-                )
-            if not os.path.exists(wsi_directory):
-                raise FileNotFoundError(
-                    f"{wsi_directory} path does not exist, make sure it is an absolute path"
-                )
-
-        if not isinstance(store_path, str):
-            raise TypeError(
-                f"'store_path' must be of type 'str', got {type(store_path)}"
-            )
-
-        if not isinstance(models_to_use, Iterable):
-            raise TypeError(
-                f"'models_to_use' must be an iterable, got {type(models_to_use)}"
-            )
-        if not all([isinstance(elem, str) for elem in models_to_use]):
-            raise ValueError("'models_to_use' must be list of strings")
-
-        if not isinstance(patch_sizes, Iterable):
-            raise TypeError(
-                f"'patch_sizes' must be an Iterable, got {type(patch_sizes)}"
-            )
-        if not all([isinstance(elem, int) for elem in patch_sizes]):
-            raise ValueError(
-                f"'patch_sizes' must be a contain integers {type(patch_sizes)}"
-            )
-
-        if not isinstance(create_if_not_exists, bool):
-            raise TypeError(
-                f"'create_if_not_exists' must be of type 'bool', got {type(create_if_not_exists)}"
-            )
-        if not isinstance(use_cuda, bool):
-            raise TypeError(f"'use_cuda' must be of type 'bool', got {type(use_cuda)}")
-        if not isinstance(enable_observability, bool):
-            raise TypeError(
-                f"'enable_observability' must be of type 'bool', got {type(enable_observability)}"
-            )
-        if not isinstance(exporter_port, int):
-            raise TypeError(
-                f"'exporter_port' must be of type 'int', got {type(exporter_port)}"
-            )
-
-        # Check if store path exists and create if create_if_not_exists=True
-        if not os.path.exists(store_path):
-            if create_if_not_exists:
-                os.makedirs(name=store_path, exist_ok=True)
-            else:
-                raise FileNotFoundError(
-                    f"{store_path} does not exist, make sure you mapped the directory correctly and gave an absolute path"
-                )
-
-        # Remove whitespace and lowercase, to avoid case sensitive errors
-        models_to_use = [model.strip().lower() for model in models_to_use]
-
-        # Check if models are implemented, hashing in dictionary is faster than linear checking the keys
-        for model in models_to_use:
-            try:
-                MODEL_DICT[model]
-            except KeyError:
-                raise ValueError(
-                    f"model '{model}' is not implemented, available models are: {list(MODEL_DICT.keys())}"
-                )
 
         # Attributes
         self.tcga_wsi_report_dataframe = (
@@ -160,6 +87,7 @@ class Pipeline:
             if tcga_wsi_report_dataframe is not None
             else None
         )
+
         self.wsi_directory = wsi_directory
         self.report_dataframe = (
             prepare_csv(report_dataframe) if report_dataframe is not None else None
@@ -168,7 +96,8 @@ class Pipeline:
         self.models_to_use = models_to_use
         self.store_path = store_path
         self.patch_sizes = patch_sizes
-        self.use_cuda = use_cuda
+        self.batch_size = batch_size
+        self.device = device
 
         # Arguments for Patch Extractor
         self.area_threshold = kwargs.get("area_threshold", 100)
@@ -176,10 +105,13 @@ class Pipeline:
         self.max_holes = kwargs.get("max_holes", 8)
         self.white_threshold = kwargs.get("white_threshold", 15)
         self.black_threshold = kwargs.get("black_threshold", 50)
-        self.return_tensor = kwargs.get("return_tensor", True)
+
+        # Arguments for GDCWrapper
+        self.max_retries = kwargs.get("max_retries", 5)
 
         # TODO: Enable TLS (certfile... etc)
-        if enable_observability:
+        self.enable_observability = enable_observability
+        if self.enable_observability:
             self.registry = CollectorRegistry()
 
             self.wsi_counter = Counter(
@@ -187,39 +119,138 @@ class Pipeline:
                 documentation="The number of WSI processed so far",
                 registry=self.registry,
             )
+
             self.report_counter = Counter(
                 name="report_counter",
                 documentation="The number of reports processed so far",
                 registry=self.registry,
             )
-            self.pipeline_finished = Counter(
-                name="pipeline_finished",
-                documentation="Sets value to 1 when pipeline is finished. Useful to trigger alerts.",
-                registry=self.registry,
-            )
+
             self.error_counter = Counter(
                 name="error_counter",
                 documentation="The number of errors so far",
                 registry=self.registry,
             )
-            start_http_server(port=exporter_port, addr="0.0.0.0")
+
+            self.status = Gauge(
+                name="pipeline_status",
+                documentation="Pipeline status (0 - Download, 1 - Processing, 2 - Finished)",
+                registry=self.registry,
+            )
+
+            self.push_gateway_url = kwargs.get("push_gateway_url")
+            self.push_gateway_job = kwargs.get("push_gateway_job")
+            start_http_server(
+                port=exporter_port,
+                addr=kwargs.get("bind_address"),
+                registry=self.registry,
+            )
+            logging.info(f"Metrics server started on {exporter_port}")
         else:
             self.registry = None
             self.wsi_counter = None
             self.report_counter = None
             self.pipeline_finished = None
             self.error_counter = None
-
-        # List containing the WSIs that could not be embedded (due to errors in download)
-        self.error_logs = {"file_or_object": [], "error_type": []}
+            self.push_gateway_url = None
+            self.push_gateway_job = None
+            self.info = None
 
         return
+
+    def attempt_download(self, slide_id) -> bool:
+        """
+        Attempts to download a WSI from GDC
+
+        :param slide_id: The slide id
+        :type slide_id: str
+
+        :returns: True if the download is correct, False otherwise
+        """
+        # Attempt to download WSI in a temporary storage. Since there can be errors when downloading
+        # we have max_retries parameters
+        # TODO: Add requests.Session() when parallelizing
+        for retry in range(1, self.max_retries + 1):
+            # Attempt download
+            try:
+                correct_download = GDCWrapper.download_wsi(
+                    slide_id=slide_id,
+                    dir_path=os.path.join(self.store_path, "temp"),
+                    filename=slide_id,
+                    check_md5_at_end=True,
+                )
+
+                # File downloaded, but wrong MD5
+                if not correct_download:
+                    logging.error(
+                        f"Incorrect MD5 checksum of {slide_id}, retrying ({retry} / {self.max_retries + 1})"
+                    )
+                    continue
+
+                logging.info(f"Correct MD5 Checksum for {slide_id}")
+                return True
+
+            # We catch any error, but don't stop pipeline
+            except EmptyHitList as ehl:
+                logging.error(
+                    f"Empty hit list when downloading WSI {slide_id}, skipping - Details: {ehl}"
+                )
+
+                # Stop retrying
+                return False
+
+            except (HTTPError, ConnectionError, ConnectTimeout) as error:
+                logging.exception(
+                    f"Network Exception when downloading WSI {slide_id} ({retry} / {self.max_retries + 1}) - Details: {error}"
+                )
+
+                # If observability is on, increment error counter
+                if self.error_counter is not None:
+                    self.error_counter.inc(1)
+
+                # Before re attempting the download, we wait some time
+                time.sleep(30 * retry)
+
+                # TODO: Prometheus Export status = 'retrying'
+                continue
+
+            except Exception as e:
+                logging.exception(
+                    f"Unexpected Exception when downloading WSI {slide_id} ({retry} / {self.max_retries + 1}) - Details: {e}"
+                )
+
+                # If observability is on, increment error counter
+                if self.error_counter is not None:
+                    self.error_counter.inc(1)
+
+                # Before re attempting the download, we wait some time
+                time.sleep(30 * retry)
+
+                # TODO: Prometheus Export status = 'sleeping'
+                continue
+
+        # Max retries reached and didn't download, skip it
+        return False
 
     def _create_store_paths(self) -> None:
         """
         Creates store paths for coords, patch embeddings and report_embeddings
         """
 
+        # Make folders for TITAN, PRISM and Gigapath separately
+        for slide_model in ["titan", "prism", "gigapath_slide"]:
+            os.makedirs(
+                os.path.join(self.store_path, "slide_embeddings", slide_model),
+                exist_ok=True,
+            )
+
+        # For PRISM, we save two things, the embeddings and the latents
+        os.makedirs(
+            os.path.join(self.store_path, "slide_embeddings", "prism", "slide_latents"),
+            exist_ok=True,
+        )
+
+        # Patch embeddings and coords
         for patch_size in self.patch_sizes:
             # e.g. 256x256
             patch_str = str(patch_size) + "x" + str(patch_size)
@@ -227,106 +258,377 @@ class Pipeline:
             os.makedirs(
                 os.path.join(self.store_path, "coords", patch_str), exist_ok=True
             )
-            for model in self.models_to_use:
+
+            for model in [
+                "virchow",
+                "conch",
+                "keep",
+                "musk",
+                "wsi_llava",
+                "gigapath_patch",
+            ]:
                 os.makedirs(
                     os.path.join(self.store_path, "patch_embeddings", model, patch_str),
                     exist_ok=True,
                 )
-                os.makedirs(
-                    os.path.join(self.store_path, "report_embeddings", model),
-                    exist_ok=True,
-                )
+
+        # Report (text) embeddings
+        for model in ["titan", "prism", "keep", "musk", "wsi_llava"]:
+            os.makedirs(
+                os.path.join(self.store_path, "report_embeddings", model),
+                exist_ok=True,
+            )
+
+        # Temporary directory
+        os.makedirs(
+            os.path.join(self.store_path, "temp"),
+            exist_ok=True,
+        )
         return
 
-    def embed_patch(self, vision_encoder, patch: torch.Tensor):
+    def embed_img(self, vision_encoder, patch: torch.Tensor, device: str):
 
-        if self.use_cuda:
-            return self.patch_embedding_function(vision_encoder, patch.to("cuda"))
-        else:
-            return self.patch_embedding_function(vision_encoder, patch)
-
-    def embed_report(self, text_encoder, tokenizer, report: str):
-
-        # Tokenize
-        report = tokenizer(
-            report,
-            max_length=1024,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
+        return self.img_embedding_function(
+            vision_encoder=vision_encoder, patch=patch, device=device
         )
 
-        if self.use_cuda:
-            return self.report_embedding_function(
-                text_encoder, tokenized_report=report.to("cuda")
-            )
-        else:
-            return self.report_embedding_function(text_encoder, tokenized_report=report)
+    def embed_report(
+        self, model_name: str, text_encoder, tokenizer, text: str, device: str
+    ):
 
-    def set_embedding_function_reference(self, model_name: str) -> None:
+        if model_name == "titan" or model_name == "prism":
+            # We process them separately
+            return None
+
+        # Tokenize
+        tokenized_text = self.tokenizing_function(text, tokenizer, device)
+
+        # Get text report
+        return self.report_embedding_function(
+            text_encoder,
+            **tokenized_text,  # Unpack kwargs
+        )
+
+    def set_function_references(self, model_name: str) -> None:
         """
-        Sets the embedding function depending on the model
+        Sets the embedding and tokenizing functions depending on the model
 
         :param model_name: The model name
         :type model: str
+        :raises NotImplementedError: Model is not available
         """
 
         if model_name == "keep":
-            self.patch_embedding_function = model_utils.get_keep_patch_embeddings
-            self.report_embedding_function = model_utils.get_keep_report_embeddings
-        elif model_name == "wsi_llava":
-            self.patch_embedding_function = model_utils.get_wsi_llava_patch_embeddings
+            self.img_embedding_function = model_forwards.get_patch_embeddings
+            self.tokenizing_function = model_forwards.keep_tokenize
+            self.report_embedding_function = model_forwards.get_keep_text_embeddings
+
+        elif model_name == "conch":
+            self.img_embedding_function = model_forwards.get_patch_embeddings
+            self.tokenizing_function = lambda *args: (
+                None
+            )  # CONCH doesn't have tokenizer
             self.report_embedding_function = lambda *args: (
                 None
-            )  # We don't want the report
+            )  # CONCH doesn't have text encoder
+
+        elif model_name == "virchow":
+            self.img_embedding_function = model_forwards.get_virchow_patch_embeddings
+            self.tokenizing_function = lambda *args: (
+                None
+            )  # Virchow doesn't have tokenizer
+            self.report_embedding_function = lambda *args: (
+                None
+            )  # Virchow doesn't have text encoder
+
+        elif model_name == "gigapath_patch":
+            self.img_embedding_function = model_forwards.get_gigapath_patch_embeddings
+            self.tokenizing_function = lambda *args: None
+            self.report_embedding_function = lambda *args: None
+
+        elif model_name == "musk":
+            self.img_embedding_function = model_forwards.get_musk_patch_embeddings
+            self.tokenizing_function = model_forwards.musk_tokenize
+            self.report_embedding_function = model_forwards.get_musk_text_embeddings
+
+        elif model_name == "prism":
+            self.img_embedding_function = model_forwards.get_prism_slide_embedding
+            self.tokenizing_function = model_forwards.prism_tokenize
+            self.report_embedding_function = model_forwards.get_prism_text_embeddings
+
+        elif model_name == "titan":
+            self.img_embedding_function = model_forwards.get_titan_slide_embedding
+            self.tokenizing_function = model_forwards.titan_tokenize
+            self.report_embedding_function = model_forwards.get_titan_text_embeddings
+
+        elif model_name == "gigapath_slide":
+            self.img_embedding_function = model_forwards.get_gigapath_slide_embedding
+            self.tokenizing_function = lambda *args: None
+            self.report_embedding_function = lambda *args: None
+
+        elif model_name == "wsi_llava":
+            self.img_embedding_function = lambda *args: None
+            self.tokenizing_function = model_forwards.wsi_llava_tokenize
+            self.report_embedding_function = (
+                model_forwards.get_wsi_llava_text_embeddings
+            )
         else:
             raise NotImplementedError(
-                f"Patch and report embedding functions for {model_name} not yet implemented, available are {list(MODEL_DICT.keys())}"
+                f"Patch, tokenizing and report embedding functions for {model_name} not yet implemented, available are {list(MODEL_DICT.keys())}"
             )
 
         return
 
-    # TODO: Separate patch embeddings and WSI embeddings
-    # TODO: Process patches by batches
+    def process_prism(
+        self,
+        vision_encoder,
+        text_encoder,
+        tokenizer,
+        report: str,
+        patch_str: str,
+        slide_id: str,
+        device: str,
+    ):
+        """
+        Processes the embeddings for PRISM.
+        WARNING: Prism requires the virchow2 patch latents to compute a text embedding.
+        If you don't have patch embedding and you only have a report, you can't use this function
+        """
+
+        # Load patch embeddings
+        patch_embeddings = torch_from_numpy(
+            np.load(
+                os.path.join(  # PRISM needs Virchow2 embeddings
+                    self.store_path,
+                    "patch_embeddings",
+                    "virchow",
+                    patch_str,
+                    slide_id + ".npy",
+                )
+            )
+        )
+
+        # Get slide embedding
+        slide_embedding, slide_latents = self.img_embedding_function(
+            vision_encoder, device, patch_embeddings
+        )
+
+        # Save both
+        np.save(
+            file=os.path.join(
+                self.store_path,
+                "slide_embeddings",
+                "prism",
+                "slide_embedding",
+                slide_id,
+            ),
+            arr=slide_embedding,
+        )
+
+        np.save(
+            file=os.path.join(
+                self.store_path,
+                "slide_embeddings",
+                "prism",
+                "slide_latents",
+                slide_id,
+            ),
+            arr=slide_latents,
+        )
+
+        # Add to metadata
+        self.metadata["prism"].append(slide_embedding.shape)
+
+        if text_encoder is not None:
+            # Tokenize
+            tokenized_text = self.tokenizing_function(report, tokenizer, device)
+
+            # Get report embedding, it's kind of a special case from PRISM, where we manually set kwargs
+            report_embedding = self.report_embedding_function(
+                text_encoder,
+                input_ids=tokenized_text["input_ids"],
+                patch_latents=torch_from_numpy(slide_latents).to(
+                    device
+                ),  # img_embedding_function returns numpy
+            )
+
+            # Save report
+            np.save(
+                file=os.path.join(
+                    self.store_path,
+                    "report_embeddings",
+                    "prism",
+                    slide_id + "_report",
+                ),
+                arr=report_embedding,
+            )
+
+        return
+
+    def process_titan(
+        self,
+        vision_encoder,
+        text_encoder,
+        tokenizer,
+        report: str,
+        patch_size: int,
+        patch_str: str,
+        slide_id: str,
+        device: str,
+    ):
+        """
+        Processes the embeddings for TITAN
+        """
+
+        # In case we only want the report
+        if vision_encoder is not None:
+            patch_embeddings = torch_from_numpy(
+                np.load(
+                    os.path.join(  # TITAN needs conch embeddings
+                        self.store_path,
+                        "patch_embeddings",
+                        "conch",
+                        patch_str,
+                        slide_id + ".npy",
+                    )
+                )
+            )
+
+            # Titan also needs the coords
+            coords = torch_from_numpy(
+                np.load(
+                    os.path.join(
+                        self.store_path, "coords", patch_str, slide_id + ".npy"
+                    )
+                )
+            )
+
+            # Get slide embedding
+            slide_embedding = self.img_embedding_function(
+                vision_encoder, device, patch_embeddings, coords, patch_size
+            )
+            np.save(
+                file=os.path.join(
+                    self.store_path,
+                    "slide_embeddings",
+                    "titan",
+                    slide_id,
+                ),
+                arr=slide_embedding,
+            )
+
+            # Add to metadata
+            self.metadata["titan"].append(slide_embedding.shape)
+
+        if text_encoder is not None:
+            # Tokenize
+            tokenized_text = self.tokenizing_function(report, tokenizer, device)
+
+            # Get report embedding
+            report_embedding = self.report_embedding_function(
+                text_encoder, **tokenized_text
+            )
+
+            # Save report
+            np.save(
+                file=os.path.join(
+                    self.store_path,
+                    "report_embeddings",
+                    "titan",
+                    slide_id + "_report",
+                ),
+                arr=report_embedding,
+            )
+
+        return
+
+    def process_gigapath_slide(
+        self,
+        patch_size: int,
+        patch_str: str,
+        slide_id: str,
+        device: str,
+    ):
+        """
+        Processes the embeddings for Prov-Gigapath, it's a special case because to load the model we need to dynamically compute the slide grids
+        """
+        patch_embeddings = torch_from_numpy(
+            np.load(
+                os.path.join(  # Prov-Gigapath-slide needs conch embeddings Prov-Gigapath-patch
+                    self.store_path,
+                    "patch_embeddings",
+                    "gigapath_patch",
+                    patch_str,
+                    slide_id + ".npy",
+                )
+            )
+        )
+
+        coords = np.load(
+            os.path.join(self.store_path, "coords", patch_str, slide_id + ".npy")
+        )
+
+        vision_encoder = model_utils.load_gigapath_slide(coords, patch_size, device)
+
+        # Compute embedding and save
+        slide_embedding = model_forwards.get_gigapath_slide_embedding(
+            vision_encoder, device, patch_embeddings, coords
+        )
+        np.save(
+            file=os.path.join(
+                self.store_path,
+                "slide_embeddings",
+                "gigapath_slide",
+                slide_id,
+            ),
+            arr=slide_embedding,
+        )
+
+        # Add to metadata
+        self.metadata["gigapath_slide"].append(slide_embedding.shape)
+
+        return
+
     def _process_tcga(self) -> None:
         """
         Processes the tcga_wsi_report_dataframe
         """
         # Disable gradients
         with torch.no_grad():
-            for slide_id, report in zip(
-                self.tcga_wsi_report_dataframe["slide_id"].values,
-                self.tcga_wsi_report_dataframe["report"].values,
+            for idx, (slide_id, report) in enumerate(
+                zip(
+                    self.tcga_wsi_report_dataframe["slide_id"].values,
+                    self.tcga_wsi_report_dataframe["report"].values,
+                )
             ):
-                # Download WSI in a temporary storage
-                correct_download = GDCWrapper.download_wsi(
-                    slide_id=slide_id,
-                    dir_path=os.path.join(self.store_path, "temp"),
-                    filename=slide_id,
-                    # Usually there is no error when downloading, but just in case, we set the retries
-                    max_retries=3,
-                    create_if_not_exists=True,
-                    check_md5_at_end=True,
-                )
+                # Attempt download
+                if self.enable_observability:
+                    self.status.set(0)
+                continue_loop = self.attempt_download(slide_id)
 
-                # Something went wrong, do not abort pipeline, skip to next one
-                if not correct_download:
-                    print(
-                        f"Error when downloading {slide_id}, skipping to next WSI",
-                        file=sys.stderr,
+                if not continue_loop:
+                    logging.error(f"Skipping WSI {slide_id}")
+                    continue
+
+                # Load WSI if everything went well, here there is not a try except, because we directly downloaded it and checked md5.
+                # There shouldn't be any errors...
+                try:
+                    wsi = load_wsi(
+                        path=os.path.join(self.store_path, "temp", slide_id + ".svs"),
                     )
-                    self.error_logs["file_or_object"].append(slide_id)
-                    self.error_logs["error_type"].append("MD5 Checksum error")
 
-                    # If observability is on, increment error counter
-                    if self.error_counter is not None:
-                        self.error_counter.inc(1)
-                        continue
+                # But just in case
+                except Exception as e:
+                    logging.exception(
+                        f"Unexpected exception when loading WSI {slide_id} - Details: {e}"
+                    )
+                    continue
 
-                # Load WSI if everything went well
-                wsi = load_wsi(
-                    path=os.path.join(self.store_path, "temp", slide_id + ".svs")
-                )
+                if self.enable_observability:
+                    self.status.set(1)
+
+                # Add slide to index of metadata
+                self.metadata_index.append(slide_id)
 
                 # Iterate over implemented models
                 for model_name in tqdm(
@@ -334,29 +636,21 @@ class Pipeline:
                     desc="Iterating over models...",
                     total=len(self.models_to_use),
                 ):
-                    print(f"Current model {model_name}", file=sys.stdout)
-
-                    # Set embedding function
-                    self.set_embedding_function_reference(model_name)
-
-                    # Get vision encoder
-                    vision_encoder = model_utils.get_vision_encoder_from(
-                        model_name=model_name, use_cuda=self.use_cuda
+                    # Load model
+                    vision_encoder, img_transforms, text_encoder, tokenizer = (
+                        model_utils.load_model(model_name, self.device)
                     )
 
-                    # Get text encoder and tokenizer
-                    text_encoder = model_utils.get_text_encoder_from(
-                        model_name=model_name, use_cuda=self.use_cuda
-                    )
-                    tokenizer = model_utils.get_tokenizer(model_name=model_name)
+                    # Set reference to processing functions
+                    self.set_function_references(model_name)
 
-                    # If the WSI has an associated report, embed it
-                    if report != "Unknown":
+                    # If the WSI has an associated report and we want to get text embedding
+                    if text_encoder is not None and report != MISSING_REPORT_VALUE:
                         report_embedding = self.embed_report(
-                            text_encoder, tokenizer, report
+                            model_name, text_encoder, tokenizer, report, self.device
                         )
 
-                        # Sometimes we return None since we don't want the report embedding, we don't save it in that case
+                        # When text_encoder is TITAN or PRISM we return a None
                         if report_embedding is not None:
                             np.save(
                                 file=os.path.join(
@@ -368,8 +662,8 @@ class Pipeline:
                                 arr=report_embedding,
                             )
 
-                        if self.report_counter is not None:
-                            self.report_counter.inc(1)
+                            if self.report_counter is not None:
+                                self.report_counter.inc(1)
 
                     # Generate patches and embed
                     for patch_size in tqdm(
@@ -377,37 +671,81 @@ class Pipeline:
                     ):
                         coords_list, patch_embedding_list = [], []
                         extractor = PatchExtractor(
+                            wsi=wsi,
+                            patch_size=patch_size,
+                            img_transforms=img_transforms,
                             area_threshold=self.area_threshold,
                             hole_area_threshold=self.hole_area_threshold,
                             max_holes=self.max_holes,
                             white_threshold=self.white_threshold,
                             black_threshold=self.black_threshold,
-                            return_numpy=self.return_tensor,
                         )
 
-                        for coords, patch in extractor.generate_patches(
-                            wsi=wsi, patch_size=patch_size
+                        # e.g. 256x256
+                        patch_str = str(patch_size) + "x" + str(patch_size)
+                        logging.info(
+                            f"Index: {idx + 1}, current model {model_name}, patch_size {patch_str}"
+                        )
+
+                        # Before call batch_generate_patches(), we process PRISM, TITAN and gigapath_slide separately, because we gave img_transforms = None
+                        if model_name == "prism":
+                            self.process_prism(
+                                vision_encoder,
+                                text_encoder,
+                                tokenizer,
+                                report,
+                                patch_str,
+                                slide_id,
+                                self.device,
+                            )
+                            continue
+
+                        elif model_name == "titan":
+                            self.process_titan(
+                                vision_encoder,
+                                text_encoder,
+                                tokenizer,
+                                report,
+                                patch_size,
+                                patch_str,
+                                slide_id,
+                                self.device,
+                            )
+                            continue
+
+                        elif model_name == "gigapath_slide":
+                            self.process_gigapath_slide(
+                                patch_size, patch_str, slide_id, self.device
+                            )
+                            continue
+
+                        elif vision_encoder is None:
+                            break
+
+                        for coords, patch in extractor.batch_generate_patches(
+                            batch_size=self.batch_size
                         ):
                             # Append coordinates of the patch
                             coords_list.append(coords)
 
-                            (patch_embedding,) = self.embed_patch(vision_encoder, patch)
+                            patch_embedding = self.embed_img(
+                                vision_encoder, patch, self.device
+                            )
                             patch_embedding_list.append(patch_embedding)
-
-                        # e.g. 256x256
-                        patch_str = str(patch_size) + "x" + str(patch_size)
 
                         # Store coordinates, patch embeddings and report embeddings
                         # First, create np arrays by stacking the lists
-                        coords = np.stack(coords_list, axis=0)
-                        patch_embedding_list = np.stack(patch_embedding_list, axis=0)
+                        coords_list = np.concatenate(coords_list, axis=0)
+                        patch_embedding_list = np.concatenate(
+                            patch_embedding_list, axis=0
+                        )
 
-                        # Store embeddings
+                        # Store coords and embeddings
                         np.save(
                             file=os.path.join(
                                 self.store_path, "coords", patch_str, slide_id
                             ),
-                            arr=coords,
+                            arr=coords_list,
                         )
                         np.save(
                             file=os.path.join(
@@ -420,6 +758,17 @@ class Pipeline:
                             arr=patch_embedding_list,
                         )
 
+                        # Add to metadata
+                        self.metadata[model_name].append(patch_embedding_list.shape)
+
+                    # Delete models to free memory
+                    del vision_encoder
+                    del text_encoder
+
+                    # Garbage collector and cache
+                    gc.collect()
+                    cuda_empty_cache()
+
                 # Remove temporary WSI
                 os.remove(path=os.path.join(self.store_path, "temp", slide_id + ".svs"))
 
@@ -427,9 +776,14 @@ class Pipeline:
                 if self.wsi_counter is not None:
                     self.wsi_counter.inc(1)
 
+                # Also, log info
+                logging.info(
+                    f"WSI {slide_id} processed: ({idx + 1} / {len(self.tcga_wsi_report_dataframe)})"
+                )
         return
 
-    # TODO: Process patches by batches
+    # TODO: if files are repaired, it should also be deleted once it is processed, but the loop structure doesn't allow it
+    # Here we optimize memory because we do model -> all WSIs but if we do WSI -> all models we could do that at the cost of read I/O operations
     def _process_wsi_directory(self):
         """
         Processes the wsi_directory
@@ -442,36 +796,35 @@ class Pipeline:
                     total=len(self.models_to_use),
                 )
             ):
-                print(f"Current model {model_name}", file=sys.stdout)
-                # Set embedding function
-                self.set_embedding_function_reference(model_name)
+                logging.info(f"Current model {model_name}")
 
-                # For WSI processing we only need the vision part of each model
-                vision_encoder = model_utils.get_vision_encoder_from(
-                    model_name=model_name, use_cuda=self.use_cuda
+                # Load model
+                vision_encoder, img_transforms, _, _ = model_utils.load_model(
+                    model_name, self.device
                 )
 
-                for wsi_path in tqdm(
-                    os.listdir(self.wsi_directory),
-                    desc="Extracting embeddings from WSI directory...",
+                # Set embedding function
+                self.set_function_references(model_name)
+
+                for idx, wsi_path in enumerate(
+                    tqdm(
+                        os.listdir(self.wsi_directory),
+                        desc="Extracting embeddings from WSI directory...",
+                    )
                 ):
                     # Try to load
                     try:
-                        # TODO: Overwrite_on_error fixed to false always?
                         wsi = load_wsi(
                             path=os.path.join(self.wsi_directory, wsi_path),
-                            overwrite_on_error=False,
+                            repair_store_path=os.path.join(
+                                self.store_path, "temp", wsi_path
+                            ),
                         )
 
                     # In case of error, do not stop pipeline, just skip it
-                    except OpenSlideUnsupportedFormatError:
-                        print(
-                            f"{wsi_path} is not a supported format by OpenSlide, cannot proceed",
-                            file=sys.stderr,
-                        )
-                        self.error_logs["file_or_object"].append(wsi_path)
-                        self.error_logs["error_type"].append(
-                            "OpenSlideUnsupportedFormatError"
+                    except Exception as e:
+                        logging.exception(
+                            f"Unexpected exception when loading WSI {wsi_path} - Details: {e}"
                         )
 
                         # If observability is on, increment error counter, also, don't count the same error twice, just on the first model
@@ -480,91 +833,181 @@ class Pipeline:
 
                         continue
 
-                    except Exception as e:
-                        raise e("Unexpected error")
-
                     # Generate patches and embed
                     for patch_size in self.patch_sizes:
                         coords_list, patch_embedding_list = [], []
                         extractor = PatchExtractor(
+                            wsi=wsi,
+                            patch_size=patch_size,
+                            img_transforms=img_transforms,
                             area_threshold=self.area_threshold,
                             hole_area_threshold=self.hole_area_threshold,
                             max_holes=self.max_holes,
                             white_threshold=self.white_threshold,
                             black_threshold=self.black_threshold,
-                            return_tensor=self.return_tensor,
                         )
-                        for coords, patch in extractor.generate_patches(
-                            wsi=wsi, patch_size=patch_size
+
+                        # e.g. 256x256
+                        patch_str = str(patch_size) + "x" + str(patch_size)
+                        logging.info(
+                            f"Index: {idx + 1}, current model {model_name}, patch_size {patch_str}"
+                        )
+
+                        # TODO: This raises an error, handle prism and titan when only reports
+                        # maybe give csv matching slide_id with report
+                        if model_name == "prism":
+                            self.process_prism(
+                                vision_encoder,
+                                None,
+                                None,
+                                None,
+                                patch_str,
+                                ".".join(wsi_path.split(".")[:-1]),
+                                self.device,
+                            )
+                            continue
+
+                        elif model_name == "titan":
+                            self.process_titan(
+                                vision_encoder,
+                                None,
+                                None,
+                                None,
+                                patch_size,
+                                patch_str,
+                                ".".join(wsi_path.split(".")[:-1]),
+                                self.device,
+                            )
+                            continue
+
+                        elif model_name == "gigapath_slide":
+                            self.process_gigapath_slide(
+                                patch_size,
+                                patch_str,
+                                ".".join(wsi_path.split(".")[:-1]),
+                                self.device,
+                            )
+                            continue
+
+                        for coords, patch in extractor.batch_generate_patches(
+                            batch_size=self.batch_size
                         ):
                             # Append coordinates of the patch
                             coords_list.append(coords)
 
-                            (patch_embedding,) = self.embed_patch(vision_encoder, patch)
+                            patch_embedding = self.embed_img(
+                                vision_encoder, patch, self.device
+                            )
                             patch_embedding_list.append(patch_embedding)
-
-                        # e.g. 256x256
-                        patch_str = str(patch_size) + "x" + str(patch_size)
 
                         # Store coordinates, patch embeddings and report embeddings
                         # First, create np arrays by stacking the lists
-                        coords = np.stack(coords_list, axis=0)
-                        patch_embedding_list = np.stack(patch_embedding_list, axis=0)
+                        coords_list = np.concatenate(coords_list, axis=0)
+                        patch_embedding_list = np.concatenate(
+                            patch_embedding_list, axis=0
+                        )
 
-                        # Store embeddings
+                        # Store coords and embeddings
                         np.save(
                             file=os.path.join(
                                 self.store_path,
                                 "coords",
                                 patch_str,
-                                "-".join(wsi_path.split(".")[:2]),
+                                ".".join(wsi_path.split(".")[:-1]),
                             ),
-                            arr=coords,
+                            arr=coords_list,
                         )
+
                         np.save(
                             file=os.path.join(
                                 self.store_path,
                                 "patch_embeddings",
                                 model_name,
                                 patch_str,
-                                "-".join(wsi_path.split(".")[:2]),
+                                ".".join(wsi_path.split(".")[:-1]),
                             ),
                             arr=patch_embedding_list,
                         )
+
+                        # Add to metadata
+                        self.metadata[model_name].append(patch_embedding_list.shape)
 
                 # If we enabled observability, export 1 more WSI processed
                 if self.wsi_counter is not None:
                     self.wsi_counter.inc(1)
 
+                # Also, log info
+                logging.info(
+                    f"WSI {wsi_path} processed for model {model_name}: ({idx + 1} / {len(os.listdir(self.wsi_directory)) + 1})"
+                )
+
+                # Delete models to free memory
+                del vision_encoder
+
+                # Garbage collector and cache
+                gc.collect()
+                cuda_empty_cache()
+
+            # Add slides to metadata
+            self.metadata_index.extend(os.listdir(self.wsi_directory))
         return
 
+    # TODO: Fix this function
     def _process_report_dataframe(self):
         """
         Processes the report_dataframe
         """
         with torch.no_grad():
-            for model_name in MODEL_DICT.keys():
-                # We don't want reports from wsi_llava
-                if model_name == "wsi_llava":
+            for model_name in self.models_to_use:
+                # Some models don't have text encoders, or simply, we don't want text embeddings from them
+                if model_name in NO_TEXT_EMBEDDING:
                     continue
 
-                # Set embedding function
-                self.set_embedding_function_reference(model_name)
-
-                # To process reports we only need the tokenizer and the text encoder of a model
-                text_encoder = model_utils.get_text_encoder_from(
-                    model_name=model_name, use_cuda=self.use_cuda
+                # Load model
+                _, _, text_encoder, tokenizer = model_utils.load_model(
+                    model_name, self.device
                 )
-                tokenizer = model_utils.get_tokenizer(model_name=model_name)
+
+                # Set embedding function
+                self.set_function_references(model_name)
 
                 for report_id, report in zip(
                     self.report_dataframe["report_id"].values,
                     self.report_dataframe["report"],
                 ):
+                    # TODO: Optimize this add report_only to set_function_reference
+                    # PRISM is a special case, if there is no matching report_id == slide_id skip it
+                    if model_name == "prism":
+                        self.process_prism(
+                            None,
+                            text_encoder,
+                            tokenizer,
+                            report,
+                            None,
+                            report_id,
+                            self.device,
+                        )
+                        continue
+
+                    elif model_name == "titan":
+                        self.process_titan(
+                            None,
+                            text_encoder,
+                            tokenizer,
+                            report,
+                            None,
+                            None,
+                            report_id,
+                            self.device,
+                        )
+                        continue
                     # Get report embedding and save it
                     report_embedding = self.embed_report(
-                        text_encoder, tokenizer, report
+                        model_name, text_encoder, tokenizer, report, self.device
                     )
+
+                    if report_embedding is None:
+                        print(f"DEBUG None {model_name}")
                     np.save(
                         file=os.path.join(
                             self.store_path, "report_embeddings", model_name, report_id
@@ -587,28 +1030,45 @@ class Pipeline:
         # Create folders to store results
         self._create_store_paths()
 
+        # TODO: Improve Metadata gathering
+        self.metadata = {
+            model: [] for model in self.models_to_use if model != "wsi_llava"
+        }
+        self.metadata_index = []
+
         if self.tcga_wsi_report_dataframe is not None:
+            # if self.enable_observability:
+            # self.info.info({"step": "TCGA"})
+
             self._process_tcga()
 
         if self.wsi_directory is not None:
+            # if self.enable_observability:
+            # self.info.info({"step": "Directory"})
+
             self._process_wsi_directory()
 
         if self.report_dataframe is not None:
+            raise NotImplementedError("not yet implemented")
             self._process_report_dataframe()
 
         # Prometheus doesn't have time to scrape the pipeline finishing, we push to gateway
-        if self.pipeline_finished is not None:
-            self.pipeline_finished.inc(1)
-            push_to_gateway(
-                gateway="localhost:9091",
-                job=self.kwargs.get("PUSH_GATEWAY_JOB", "pipeline_push_gateway"),
-                registry=self.registry,
-            )
+        if self.enable_observability:
+            self.status.set(2)
 
-        # Write errors
-        if len(self.error_logs) > 0:
-            df = pd.DataFrame(data=self.error_logs)
-            df.drop_duplicates(inplace=True)
-            df.to_csv(self.store_path + "/errors.csv", index=False)
+            if self.push_gateway_url is not None and self.push_gateway_job is not None:
+                push_to_gateway(
+                    gateway=self.push_gateway_url,
+                    job=self.push_gateway_job,
+                    registry=self.registry,
+                )
+
+        # Write metadata
+        pd.DataFrame(data=self.metadata, index=self.metadata_index).to_csv(
+            os.path.join(self.store_path, "metadata.csv")
+        )
+
+        # Finally, remove temporary folder
+        shutil.rmtree(os.path.join(self.store_path, "temp"))
 
         return

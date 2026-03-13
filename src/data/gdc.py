@@ -1,19 +1,23 @@
 import requests
-from tqdm import tqdm
-import traceback
+from requests.exceptions import HTTPError, ConnectionError, ConnectTimeout
+from tqdm_loggable.auto import tqdm
 import os
-import time
 import sys
 from pathlib import Path
 import json
 from typing import Iterable
-from urllib.error import HTTPError
 from pathlib import PosixPath
 
 # Adjust path to reach data and config
 sys.path.append(str(Path(__file__).parent.parent.parent))
-from config.config import GDC_FILES_ENDPOINT, GDC_DATA_ENDPOINT, GDC_DOWNLOAD_HEADERS
+from config.config import (
+    GDC_FILES_ENDPOINT,
+    GDC_DATA_ENDPOINT,
+    GDC_DOWNLOAD_HEADERS,
+    GDC_TIMEOUT,
+)
 from src.utils.utils import check_md5
+from src.utils.exceptions import EmptyHitList
 
 from numpy import nan
 import pandas as pd
@@ -24,17 +28,17 @@ from pydantic import BaseModel, field_validator
 class GDCResponse(BaseModel):
     response: dict
 
-    # If there are no hits, the file is unavailable for download
     @field_validator("response", check_fields=False)
     def check_type(cls, response):
         if not isinstance(response, dict):
             raise ValueError('Response returned is not of type "dict"')
         return response
 
+    # If there are no hits, the file is unavailable for download
     @field_validator("response", check_fields=False)
     def check_non_empty(cls, response):
         if len(response["data"]["hits"]) == 0:
-            raise ValueError("Found empty hit list, file not available")
+            raise EmptyHitList("Found empty hit list, file not available in GDC API")
         return response
 
 
@@ -61,16 +65,13 @@ class GDCWrapper:
         return
 
     @staticmethod
-    def get_slide_data(
-        slide_id: str, return_none_on_failure: bool = False
-    ) -> GDCResponse:
+    def get_slide_data(slide_id: str) -> GDCResponse:
         """
         Calls GDC endpoint to get all data from the given slide_id
 
         :param slide_id: ID of the WSI slide
         :type slide_id: str
-        :param return_none_on_failure: Whether to return None if API call fails (True), or raise a exception (False)
-        :type return_none_on_failure: bool
+
         :return: A Pydantic validated response from the GDC API
         :rtype: GDCResponse
         """
@@ -81,9 +82,13 @@ class GDCWrapper:
                 f"argument 'slide_id' must be of type 'str', found {type(slide_id)}"
             )
 
+        # Add .svs at the end if it's not in the slide_id
+        if not slide_id.endswith(".svs"):
+            slide_id += ".svs"
+
         filters = {
             "op": "=",
-            "content": {"field": "file_name", "value": slide_id + ".svs"},
+            "content": {"field": "file_name", "value": slide_id},
         }
 
         # What the server must look for
@@ -105,28 +110,27 @@ class GDCWrapper:
         # Attempt to get slide UUID
         # Example slide_id = TCGA-05-4244-01Z-00-DX1.d4ff32cd-38cf-40ea-8213-45c2b100ac01.svs
         try:
-            response = requests.get(GDC_FILES_ENDPOINT, params=params)
+            response = requests.get(
+                GDC_FILES_ENDPOINT, params=params, timeout=GDC_TIMEOUT
+            )
             response.raise_for_status()  # Raises HTTPError
 
             # Response is a code 200 at this point
             response = GDCResponse(response=response.json())  # Raises ValueError
             return response
 
-        # API HTTPError
-        except HTTPError:
-            if return_none_on_failure:
-                return None
+        # API HTTPError, we raise it so that the caller function knows what failed
+        except HTTPError as he:
+            raise HTTPError(
+                f"Tried GET request with {slide_id} and got {response.status_code} - Details: {he}"
+            )
 
-            traceback.print_exc()
-            raise
+        # Pydantic Value Error, we raise it so that the caller function knows what failed
+        except ValueError as ve:
+            raise ValueError(f"PyDantic check failure: {ve}")
 
-        # Pydantic Value Error
-        except ValueError:
-            if return_none_on_failure:
-                return None
-
-            traceback.print_exc()
-            raise
+        except Exception as e:  # Unexpected exception
+            raise e
 
     # TODO check is self.slide_ids exists and check if use argument or not
     def build_wsi_info_csv(
@@ -281,8 +285,6 @@ class GDCWrapper:
         slide_id: str,
         dir_path: str,
         filename: str,
-        create_if_not_exists: bool = False,
-        max_retries: int = 3,
         check_md5_at_end: bool = True,
     ) -> None | bool:
         """
@@ -290,16 +292,12 @@ class GDCWrapper:
         an API call will be done.
 
         :param slide_id: ID of the WSI slide.
-        :param dir_path: Path to the directory to store the WSI (recommended absolute path).
+        :param dir_path: Path to the directory to store the WSI (recommended absolute path). Will create a one if it doesn't exist
         :param filename: Name of the WSI file.
-        :param create_if_not_exists: Whether to create a directory to store the file in case it doesn't exist.
-        :param max_retries: Number of retries in case a connection error occurs.
         :param check_md5_at_end: Whether to compute the md5 checksum at the end of downloading for corruption checking (default True).
         :type slide_id: str
         :type dir_path: str
         :type filename: str
-        :type create_if_not_exists: bool
-        :type max_retries: int
         :type check_md5_at_end: bool
         :return: None if check_md5_at_end = False
         :return True if file not corrupted, false otherwise (only when check_md5_at_end = True)
@@ -311,20 +309,11 @@ class GDCWrapper:
             raise TypeError(
                 f"argument 'slide_id' must be of type 'str', found {type(slide_id)}"
             )
-        if not isinstance(create_if_not_exists, bool):
-            raise TypeError(
-                f"argument 'create_if_not_exists' must be of type bool, found {type(create_if_not_exists)}"
-            )
         if not isinstance(dir_path, str):
             raise TypeError(
                 f"argument 'dir_path' must be of type 'str', found {type(dir_path)}"
             )
         if not os.path.isdir(dir_path):
-            if not create_if_not_exists:
-                raise FileNotFoundError(
-                    f"{dir_path} does not exist or is not a directory."
-                )
-
             # Create dir
             os.makedirs(dir_path, exist_ok=True)
 
@@ -332,10 +321,7 @@ class GDCWrapper:
             raise TypeError(
                 f"argument 'filename' must be of type 'str', found {type(filename)}"
             )
-        if max_retries is not None and not isinstance(max_retries, int):
-            raise TypeError(
-                f"argument 'max_retries' must be of type 'int', found {type(max_retries)}"
-            )
+
         if not isinstance(check_md5_at_end, bool):
             raise TypeError(
                 f"argument 'check_md5_at_end' must be of type 'bool', found {type(check_md5_at_end)}"
@@ -345,121 +331,57 @@ class GDCWrapper:
         if not filename.endswith(".svs"):
             filename += ".svs"
 
-        # Get slide data
-        wsi_data = GDCWrapper.get_slide_data(slide_id=slide_id).model_dump()[
-            "response"
-        ]["data"]["hits"][0]
+        # Get slide data, raises HTTPError or PyDantic ValueError
+        try:
+            wsi_data = GDCWrapper.get_slide_data(slide_id).model_dump()["response"][
+                "data"
+            ]["hits"][0]
+        except HTTPError as he:
+            raise he
+        except ValueError as ve:
+            raise ve
+        except Exception as e:  # Unexpected exception
+            raise e
+
         slide_uuid = wsi_data["id"]
         target_md5 = wsi_data["md5sum"]
 
-        for _ in range(max_retries):
-            try:
-                response = requests.get(
-                    GDC_DATA_ENDPOINT + slide_uuid,
-                    headers=GDC_DOWNLOAD_HEADERS,
-                    stream=True,
-                )
-                response.raise_for_status()
+        # Make request
+        response = requests.get(
+            GDC_DATA_ENDPOINT + slide_uuid,
+            headers=GDC_DOWNLOAD_HEADERS,
+            stream=True,
+            timeout=GDC_TIMEOUT,
+        )
 
-                # Save the file
-                total_size = int(response.headers.get("content-length", 0))
-                with tqdm(
-                    total=total_size,
-                    unit="B",
-                    unit_scale=True,
-                    desc=f"Downloading WSI {slide_id}",
-                ) as progress_bar:
-                    with open(os.path.join(dir_path, filename), "wb") as f:
-                        for data in response.iter_content(chunk_size=1024):
-                            progress_bar.update(len(data))
-                            f.write(data)
-                            f.flush()
+        # In case we want to handle specific exceptions in the future
+        try:
+            response.raise_for_status()
+        except (HTTPError, ConnectionError, ConnectTimeout) as error:
+            raise error
+        except Exception as e:  # Unexpected exception
+            raise e
 
-                # If we are done, exit loop
-                break
-
-            except HTTPError:
-                print("HTTP error occurred, waiting 30 seconds before trying again")
-                time.sleep(30)
-                progress_bar.clear()
-            except requests.exceptions.ConnectionError:
-                print(
-                    "Connection error occurred, waiting 30 seconds before trying again"
-                )
-                time.sleep(30)
-                progress_bar.clear()
+        # Save the file
+        total_size = int(response.headers.get("content-length", 0))
+        with tqdm(
+            total=total_size,
+            unit="B",
+            unit_scale=True,
+            desc=f"Downloading WSI {slide_id}",
+            file=sys.stdout,
+        ) as progress_bar:
+            with open(os.path.join(dir_path, filename), "wb") as f:
+                for data in response.iter_content(chunk_size=1024):
+                    progress_bar.update(len(data))
+                    f.write(data)
+                    f.flush()
 
         if check_md5_at_end:
             is_correct = check_md5(
                 path=os.path.join(dir_path, filename), target_md5=target_md5
             )
-            print(f"MD5 Checksum correct?: {is_correct}")
+
             return is_correct
 
         return
-
-    # TODO: This method is necessary?
-    def download_all_wsi(
-        self,
-        dir_path: str,
-        wsi_info_csv: pd.DataFrame = None,
-        create_if_not_exists: bool = False,
-        max_retries: int = 3,
-        check_md5_at_end: bool = True,
-    ) -> None | bool:
-        """
-        Downloads all WSIs in self.slide_ids
-        :param dir_path: Path to the directory to store the WSIs (recommended absolute path).
-        :param wsi_info_csv: CSV where 'slide_uuid' and 'md5_checksum' are stored, the csv must have 'slide_id' as the index column.
-        If not provided, an API call will be done to get those fields. You can also pass self.wsi_info if you ran build_wsi_info_csv() before
-        :param create_if_not_exists: Whether to create a directory to store the file in case it doesn't exist.
-        :param max_retries: Number of retries in case a connection error occurs.
-        :param check_md5_at_end: Whether to compute the md5 checksum at the end of downloading for corruption checking (default True).
-        :type dir_path: str
-        :type wsi_info_csv: pd.DataFrame
-        :type create_if_not_exists: bool
-        :type max_retries: int
-        :type check_md5_at_end: bool
-        :return: None if check_md5_at_end = False
-        :return True if file not corrupted, false otherwise (only when check_md5_at_end = True)
-        :rtype: None | bool
-        """
-        # Check args
-        if not isinstance(create_if_not_exists, bool):
-            raise TypeError(
-                f"argument 'create_if_not_exists' must be of type bool, found {type(create_if_not_exists)}"
-            )
-        if not isinstance(dir_path, str):
-            raise TypeError(
-                f"argument 'dir_path' must be of type 'str', found {type(dir_path)}"
-            )
-        if not os.path.isdir(dir_path):
-            if not create_if_not_exists:
-                raise FileNotFoundError(
-                    f"{dir_path} does not exist or is not a directory."
-                )
-
-            # Create dir
-            os.makedirs(path=dir_path, exist_ok=True)
-
-        if wsi_info_csv is not None and not isinstance(wsi_info_csv, pd.DataFrame):
-            raise TypeError(
-                f"argument 'wsi_info_csv' must be of type 'pd.DataFrame', found {type(wsi_info_csv)}"
-            )
-        if max_retries is not None and not isinstance(max_retries, int):
-            raise TypeError(
-                f"argument 'max_retries' must be of type 'int', found {type(max_retries)}"
-            )
-        if not isinstance(check_md5_at_end, bool):
-            raise TypeError(
-                f"argument 'check_md5_at_end' must be of type 'bool', found {type(check_md5_at_end)}"
-            )
-        for slide in self.slide_ids:
-            GDCWrapper.download_wsi(
-                slide_id=slide,
-                dir_path=dir_path,
-                filename=slide,
-                wsi_info_csv=wsi_info_csv,
-                create_if_not_exists=create_if_not_exists,
-                check_md5_at_end=check_md5_at_end,
-            )

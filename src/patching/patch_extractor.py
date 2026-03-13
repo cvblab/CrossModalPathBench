@@ -1,4 +1,4 @@
-import openslide
+from openslide import OpenSlide
 import numpy as np
 from typing import Tuple, List, Iterator, Iterable
 from PIL.Image import Image
@@ -9,25 +9,34 @@ import os
 
 sys.path.append(str(Path(os.getcwd()).parent.parent))
 from src.utils.utils import check_contour, check_in_holes, isBlackPatch, isWhitePatch
+from config.config import PATCH_TRANSFORMS
 
-from torch import from_numpy as torch_from_numpy
+from torch import cat as torch_cat
+from torchvision import transforms
 
 
+# TODO: Dynamically patch according to magnification level
 class PatchExtractor:
     def __init__(
         self,
+        wsi: OpenSlide,
+        patch_size: int,
+        img_transforms: transforms = None,
         area_threshold: int = 10,
         hole_area_threshold: int = 16,
         max_holes: int = 8,
         white_threshold: int = 5,
         black_threshold: int = 40,
-        return_tensor=True,
     ):
         """
         Constructor method for PatchExtractor
 
-        :param segmentation_level: At which level to perform segmentation (default = -1, the smallest one)
-        :type segmentation_level: int
+        :param wsi: WSI OpenSlide instance
+        :type wsi: OpenSlide
+        :param patch_size: Patch size
+        :type patch_size: int
+        :param img_transforms: Torchvision transforms to apply to an image (defaults to transforms.ToTensor())
+        :type: img_transforms: torchvision.transforms
         :param area_threshold: Area threshold to filter contours
         :type area_threshold: int
         :param hole_area_threshold: Hole area threshold to filter
@@ -36,11 +45,18 @@ class PatchExtractor:
         :type max_holes: int
         :param white_threshold: Saturation threshold from which to consider that is a white patch (default 15)
         :type white_threshold: int
-        :param black_threshold: Mean RGB Color threshold from which if the mean color is less, we consider it is a black patch(default 50)
+        :param black_threshold: Mean RGB Color threshold from which if the mean color is less, we consider it is a black patch (default 50)
         :type black_threshold: int
-        :param return_numpy: Whether to return a numpy array or a PIL.Image (default True)
         """
+
         # Check args
+        if not isinstance(wsi, OpenSlide):
+            raise TypeError(f"'wsi' must be of type OpenSlide, found {type(wsi)}")
+        if not isinstance(patch_size, int):
+            raise TypeError(
+                f"'patch_size' must be of type int, found {type(patch_size)}"
+            )
+
         if not isinstance(area_threshold, int):
             raise TypeError(
                 f"'area_threshold' must be of type int, found {type(area_threshold)}"
@@ -59,18 +75,18 @@ class PatchExtractor:
             raise TypeError(
                 f"'black_threshold' must be of type int, found {type(black_threshold)}"
             )
-        if not isinstance(return_tensor, bool):
-            raise TypeError(
-                f"'return_tensor' must be of type bool, found {type(return_tensor)}"
-            )
 
         # Attributes
+        self.wsi = wsi
+        self.patch_size = patch_size
+        self.img_transforms = (
+            PATCH_TRANSFORMS if img_transforms is None else img_transforms
+        )
         self.area_threshold = area_threshold
         self.hole_area_threshold = hole_area_threshold
         self.max_holes = max_holes
         self.white_threshold = white_threshold
         self.black_threshold = black_threshold
-        self.return_tensor = return_tensor
 
         return
 
@@ -128,7 +144,7 @@ class PatchExtractor:
                 [cv2.contourArea(contours[hole_idx]) for hole_idx in holes]
             )
 
-            # To get actual area of foreground contour region, we substract the area of the holes
+            # To get actual area of foreground contour region, we subtract the area of the holes
             # Add only if above area threshold
             if contour_area - hole_areas >= self.area_threshold:
                 foreground_contours.append(contours[cont_idx])
@@ -167,7 +183,6 @@ class PatchExtractor:
         """
         Segment the tissue via HSV -> Median thresholding -> Binary threshold
         """
-
         # Read
         img = np.array(
             self.wsi.read_region(
@@ -259,6 +274,7 @@ class PatchExtractor:
         """
         Private method that makes a patch generator
         """
+
         self.segmentation_level = len(self.wsi.level_dimensions) - 1
         self.level_downsamples = self._assertLevelDownsamples()
 
@@ -282,85 +298,86 @@ class PatchExtractor:
             stop_y = start_y + h
             stop_x = start_x + w
 
-            if self.return_tensor:
-                for y in range(start_y, stop_y, self.patch_size):
-                    for x in range(start_x, stop_x, self.patch_size):
-                        # Check if patch is usable
-                        if not self.check_patch(
-                            contour,
-                            patch_location=(x, y),
-                            holes=self.holes_tissue[cont_idx],
-                        ):
-                            continue
+            # Main loop
+            for y in range(start_y, stop_y, self.patch_size):
+                for x in range(start_x, stop_x, self.patch_size):
+                    # Check if patch is usable
+                    if not self.check_patch(
+                        contour,
+                        patch_location=(x, y),
+                        holes=self.holes_tissue[cont_idx],
+                    ):
+                        continue
 
-                        patch = np.array(
-                            self.wsi.read_region(
-                                location=(x, y),
-                                level=0,
-                                size=(self.patch_size, self.patch_size),
-                            ).convert("RGB")
-                        )
+                    patch = self.wsi.read_region(
+                        location=(x, y),
+                        level=0,
+                        size=(self.patch_size, self.patch_size),
+                    ).convert("RGB")
 
-                        if isBlackPatch(
-                            patch, black_threshold=self.black_threshold
-                        ) or isWhitePatch(patch, white_threshold=self.white_threshold):
-                            continue
+                    if isBlackPatch(
+                        np.asarray(patch), black_threshold=self.black_threshold
+                    ) or isWhitePatch(
+                        np.asarray(patch), white_threshold=self.white_threshold
+                    ):
+                        continue
 
-                        # Coords and patch
-                        # We transform the numpy array into a Tensor. Also, the dimensions of the patch are
-                        # W x H x C, but models need the image as C x W x H
-                        yield (x, y), torch_from_numpy(patch).permute((2, 0, 1))
+                    # Coords and patch
+                    # We transform the numpy array into a Tensor. Also, the dimensions of the patch are
+                    # H x W x C, but models need the image as C x H x W. And also add the batch dimension, in this case:
+                    # 1 x C x H x W
+                    yield np.array([x, y]), self.img_transforms(patch).unsqueeze(0)
 
-            # Return Patch as PIL.Image
-            else:
-                for y in range(start_y, stop_y, self.patch_size):
-                    for x in range(start_x, stop_x, self.patch_size):
-                        # Check if patch is usable
-                        if not self.check_patch(
-                            contour,
-                            patch_location=(x, y),
-                            holes=self.holes_tissue[cont_idx],
-                        ):
-                            continue
-
-                        patch_PIL = self.wsi.read_region(
-                            location=(x, y),
-                            level=0,
-                            size=(self.patch_size, self.patch_size),
-                        ).convert("RGB")
-
-                        if isBlackPatch(
-                            np.array(patch_PIL), black_threshold=self.black_threshold
-                        ) or isWhitePatch(
-                            np.array(patch_PIL), white_threshold=self.white_threshold
-                        ):
-                            continue
-
-                        yield (x, y), patch_PIL
-
-    def generate_patches(
-        self, wsi: openslide.OpenSlide, patch_size: int
-    ) -> Iterator[Tuple[np.ndarray, np.ndarray | Image]]:
+    def generate_patches(self) -> Iterator[Tuple[np.ndarray, np.ndarray | Image]]:
         """
-        Generator that yields a patch from a WSI
+        Generator that yields a single patch from a WSI
+        """
+        return self._patch_generator()
+
+    def batch_generate_patches(
+        self, batch_size: int = 32
+    ) -> Iterator[Tuple[np.ndarray, Tuple[np.ndarray | Image]]]:
+        """
+        Generator that yields a batches of patches from a WSI
 
         :param wsi: The WSI to extract patches from
         :type wsi: openslide.Openslide
         :param patch_size: Patch size
         :type patch_size: int
-        :returns coords, patch: Coordenates and patch
+        :param batch_size: Batch size (default = 32)
+        :type batch_size: int
+        :returns coords, patch: Coordinates and patch (shape B x C x H x W)
         :rtype:
         """
 
-        if not isinstance(wsi, openslide.OpenSlide):
+        # Check args
+        if not isinstance(batch_size, int):
             raise TypeError(
-                f"'wsi' must be of type openslide.Openslide, found {type(wsi)}"
-            )
-        if not isinstance(patch_size, int):
-            raise TypeError(
-                f"'patch_size' must be of type int, found {type(patch_size)}"
+                f"'batch_size' must be of type int, found {type(batch_size)}"
             )
 
-        self.wsi = wsi
-        self.patch_size = patch_size
-        return self._patch_generator()
+        # Get generator
+        patch_generator = self._patch_generator()
+
+        # Generate batch of patches
+        while True:
+            coords_list, patch_list = [], []
+            try:
+                for _ in range(0, batch_size):
+                    # Get one patch and stack it
+                    # Shape 1 x C x H x W
+                    coords, patch = next(patch_generator)
+                    patch_list.append(patch)
+                    coords_list.append(coords)
+
+                if patch_list:
+                    # Patches are already transformed
+                    yield np.array(coords_list), torch_cat(patch_list)
+
+            # Generator is empty, we return whatever is left
+            except StopIteration:
+                # Yield the final partial batch if it exists
+                if patch_list:
+                    yield np.array(coords_list), torch_cat(patch_list)
+
+                break

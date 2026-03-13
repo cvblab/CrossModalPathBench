@@ -13,14 +13,30 @@ repos:
     -   id: requirements-txt-fixer
     -   id: trailing-whitespace
 -   repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.1
+    rev: v0.15.5
     hooks:
       - id: ruff-check
         types_or: [ python, pyi ]
-        exclude: LLaVa/.*
+        exclude: llava/.*
         args: [ --fix ]
       - id: ruff-format
+        exclude: llava/.*
         types_or: [ python, pyi ]
+-   repo: https://github.com/PyCQA/bandit
+    rev: 1.9.4
+    hooks:
+      - id: bandit
+        args: ["-c", "pyproject.toml", "-r", "src/"]
+        additional_dependencies: ["bandit[toml]"]
+
+-   repo: https://github.com/codespell-project/codespell
+    rev: v2.4.2
+    hooks:
+      - id: codespell
+        args: ["-w"]
+        additional_dependencies:
+          - tomli
+
 -   repo: https://github.com/commitizen-tools/commitizen
     rev: v4.13.8
     hooks:

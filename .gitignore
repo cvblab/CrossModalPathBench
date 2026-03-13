@@ -15,3 +15,8 @@ wheels/
 
 # Env files (unless specifically pushed)
 .env
+
+#For now
+notebooks/
+musk_tokenizer.spm
+prometheus.yaml

@@ -14,3 +14,5 @@
 .env
 *.md
 LICENSE
+docker-compose.yaml
+Dockerfile

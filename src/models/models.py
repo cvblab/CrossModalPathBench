@@ -1,181 +1,305 @@
 from typing import Tuple, Any
-
-from config.config import MODEL_DICT
-from config.config import KEEP_TRANSFORMS, WSI_LLAVA_TRANSFORMS
-from LLaVA.llava.model.builder import load_pretrained_model
-
+import logging
 import numpy as np
+
+from config.config import (
+    MODEL_DICT,
+    HASH_DICT,
+    VIRCHOW_HASH,
+    GIGAPATH_REFERENCE,
+    GIGAPATH_HASH,
+)
+from config.config import (
+    KEEP_TRANSFORMS,
+    GIGAPATH_TRANSFORMS,
+    MUSK_TRANSFORMS,
+    MUSK_TOKENIZER_PATH,
+)
+from src.utils.utils import fix_state_dict, get_slide_grids
+from llava.model.builder import load_pretrained_model
+
 import torch
-from torch import Tensor
 from torch.nn import Sequential
-from torch.cuda import is_available as cuda_available
-from transformers import AutoModel, AutoTokenizer
+from transformers import (
+    AutoModel,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+)
+from torchvision.transforms import transforms
+
+import timm
+from timm.data import resolve_data_config
+from timm.data.transforms_factory import create_transform
+from timm.layers import SwiGLUPacked
+
+from transformers import XLMRobertaTokenizer
+
+from gigapath import slide_encoder as gigapath_slide_encoder
+
+from musk import utils as musk_utils
 
 
-def get_vision_encoder_from(model_name: str, use_cuda: bool = True) -> AutoModel:
+def load_wsi_llava(device: str) -> Tuple[Any, Any, Any, Any]:
     """
-    Returns only the vision encoder part of a given model
+    Loads WSI_LLaVa model
 
-    :param model_name: The model name. Available ['keep']
-    :type model_name: str
-    :param to_cuda: Whether to put the model and tokenizer in cuda
-    :type to_cuda: bool
-    :return: The vision encoder
-    :rtype: AutoModel
+    :return: Returns the vision_encoder, image transforms, text_encoder and tokenizer, respectively
+    :rtype: Tuple[Any, Any, Any]
+    """
+    wsi_llava_tokenizer, wsi_llava, _, _ = load_pretrained_model(
+        model_path=MODEL_DICT["wsi_llava"],
+        model_base=None,
+        load_4bit=False,
+        model_name="wsi-llava-v1.5-7b-14",
+        device_map=device,
+        quantization_config=BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+        ),
+    )
+
+    return wsi_llava_tokenizer, wsi_llava
+
+
+def load_gigapath_slide(coords: np.ndarray, patch_stride: int, device: str) -> Any:
+    """
+    Loads gigapath slide encoder model
+
+    :param coords: Coordinates of the patches (shape [N, 2])
+    :param patch_stride: Stride at which the patches have been extracted
+    :param device: Device
+
+    :type coords: np.ndarray
+    :type patch_stride: int
+    :type device: str
+
+    :return: Returns the vision_encoder
+    :rtype: Any
     """
 
-    if not isinstance(model_name, str):
-        raise TypeError(f"'model_name' must be a string, found {type(model_name)}")
-    if not isinstance(use_cuda, bool):
-        raise TypeError(f"'to_cuda' must be a boolean, found {type(use_cuda)}")
-
-    if model_name == "keep":
-        # Get model
-        model = AutoModel.from_pretrained(
-            MODEL_DICT[model_name], trust_remote_code=True
+    # TODO: Monkey patch CWE 494?
+    vision_encoder = (
+        gigapath_slide_encoder.create_model(
+            GIGAPATH_REFERENCE,
+            "gigapath_slide_enc12l768d",
+            1536,
+            slide_ngrids=get_slide_grids(coords, patch_stride),
+            tile_size=patch_stride,
+            global_pool=True,
         )
-        vision_encoder = Sequential(model.visual, model.visual_head, KEEPNormalize())
+        .half()
+        .to(device)
+    )
 
-    if model_name == "wsi_llava":
-        # No tokenizer
-        _, vision_encoder = load_wsi_llava()
-        vision_encoder = vision_encoder.get_vision_tower()
-
-    # Put to device
-    if cuda_available() and use_cuda:
-        vision_encoder.to("cuda")
-
-    # Enable evaluation in model
     vision_encoder.eval()
     return vision_encoder
 
 
-def get_text_encoder_from(model_name: str, use_cuda: bool = True) -> AutoModel:
+def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]:
     """
-    Returns only the vision encoder part of a given model
+    Loads a model depending on its name
 
-    :param model_name: The model name. Available ['keep']
+    :param model_name: The model to load
+    :param device: Device to map the model into
     :type model_name: str
-    :param to_cuda: Whether to put the model and tokenizer in cuda
-    :type to_cuda: bool
-    :return: The vision encoder
-    :rtype: AutoModel
+    :type device: str
+
+    returns: The vision encoder, image transforms, text encoder and tokenizer, respectively
     """
 
-    if not isinstance(model_name, str):
-        raise TypeError(f"'model_name' must be a string, found {type(model_name)}")
-    if not isinstance(use_cuda, bool):
-        raise TypeError(f"'to_cuda' must be a boolean, found {type(use_cuda)}")
-
-    # Get model
-    model = AutoModel.from_pretrained(MODEL_DICT[model_name], trust_remote_code=True)
+    # First, check if model exists
+    try:
+        MODEL_DICT[model_name]
+    except KeyError as ke:
+        logging.exception(f"Model '{model_name}' not found - {ke}")
+    except Exception as e:
+        logging.error(
+            f"Unexpected error when checking if model '{model_name}'  exists - {e}"
+        )
 
     if model_name == "keep":
-        text_encoder = model.text
+        # Load whole model
+        keep = AutoModel.from_pretrained(
+            MODEL_DICT[model_name],
+            trust_remote_code=True,
+            revision=HASH_DICT[model_name],
+        )
 
-    if cuda_available() and use_cuda:
-        text_encoder.to("cuda")
+        # Vision part
+        vision_encoder = Sequential(keep.visual, keep.visual_head)
+        img_transforms = KEEP_TRANSFORMS
 
-    text_encoder.eval()
-    return text_encoder
+        # Text part
+        tokenizer = AutoTokenizer.from_pretrained(
+            MODEL_DICT[model_name],
+            trust_remote_code=True,
+            revision=HASH_DICT[model_name],
+        )
+        text_encoder = keep.text
+
+    elif model_name == "conch":
+        # Load whole model (the reference here is to load TITAN, which implements the return_conch() function)
+        conch = AutoModel.from_pretrained(
+            MODEL_DICT[model_name],
+            trust_remote_code=True,
+            revision=HASH_DICT[model_name],
+        )
+
+        vision_encoder, img_transforms = conch.return_conch()
+
+        # CONCH does not have text encoder
+        text_encoder, tokenizer = None, None
+
+    elif model_name == "virchow":
+        # There a conflict between the keys of KEEP and Virchow, if there is one, we fix the state_dict of Virchow
+        try:
+            vision_encoder = timm.create_model(
+                MODEL_DICT[model_name],
+                pretrained=True,
+                mlp_layer=SwiGLUPacked,
+                act_layer=torch.nn.SiLU,
+            )
+        except Exception:
+            # Create Virchow, without the loaded weights
+            vision_encoder = timm.create_model(
+                MODEL_DICT[model_name],
+                pretrained=False,
+                mlp_layer=SwiGLUPacked,
+                act_layer=torch.nn.SiLU,
+            )
+
+            # Get the state_dict and fix it
+            state_dict = timm.models.load_state_dict_from_hf(
+                f"paige-ai/Virchow2@{VIRCHOW_HASH}"
+            )
+            vision_encoder.load_state_dict(fix_state_dict(state_dict), strict=True)
+
+        img_transforms = create_transform(
+            **resolve_data_config(vision_encoder.pretrained_cfg, model=vision_encoder)
+        )
+
+        # Virchow2 does not have text encoder
+        text_encoder, tokenizer = None, None
+
+    # TODO: Don't fix state_dict if keys are already 'gamma'
+    elif model_name == "gigapath_patch":
+        vision_encoder = timm.create_model(MODEL_DICT[model_name], pretrained=False)
+        # Get the state_dict and fix it
+        state_dict = timm.models.load_state_dict_from_hf(
+            f"prov-gigapath/prov-gigapath@{GIGAPATH_HASH}"
+        )
+        vision_encoder.load_state_dict(fix_state_dict(state_dict), strict=True)
+        img_transforms = GIGAPATH_TRANSFORMS
+
+        text_encoder, tokenizer = None, None
+
+    # TODO: musk_utils cannot handle a revision hash, monkey patch that
+    elif model_name == "musk":
+        vision_encoder = timm.create_model("musk_large_patch16_384")
+        musk_utils.load_model_and_may_interpolate(
+            MODEL_DICT[model_name], vision_encoder, "model|module", ""
+        )
+        img_transforms = MUSK_TRANSFORMS
+
+        # Text part
+        tokenizer = XLMRobertaTokenizer(MUSK_TOKENIZER_PATH)
+
+        # MUSK's forward() is used for both text and images, so we just copy the reference to the model
+        text_encoder = vision_encoder
+
+    elif model_name == "titan":
+        # We will call encode_slide_from_patch_features to get slide_embedding
+        vision_encoder = AutoModel.from_pretrained(
+            MODEL_DICT[model_name],
+            trust_remote_code=True,
+            revision=HASH_DICT[model_name],
+        )
+
+        # TITAN uses CONCH embeddings, in the main pipeline TITAN is treated as a special case
+        img_transforms = None
+
+        # Like with MUSK, copy the reference, TITAN, implements method to get text embeddings
+        text_encoder = vision_encoder.text_encoder
+        tokenizer = text_encoder.tokenizer
+
+    elif model_name == "prism":
+        prism = AutoModel.from_pretrained(
+            MODEL_DICT[model_name],
+            trust_remote_code=True,
+            revision=HASH_DICT[model_name],
+        )
+
+        # PRISM returns two things:
+        # Image embedding
+        # Image latents - we need this to encode text also.
+        vision_encoder = CustomPRISMVision(prism)
+
+        # PRISM uses Virchow2 embeddings, in the main pipeline PRISM is treated as a special case
+        img_transforms = None
+
+        # Text part
+        tokenizer = prism.text_decoder.tokenizer
+        text_encoder = CustomPRISMText(prism)
+
+    # Gigapath slide is a special case, which is handled at pipeline.py
+    elif model_name == "gigapath_slide":
+        vision_encoder, img_transforms, text_encoder, tokenizer = None, None, None, None
+
+    # WSI LLaVa is loaded differently
+    elif model_name == "wsi_llava":
+        tokenizer, wsi_llava = load_wsi_llava(device)
+        text_encoder = wsi_llava.model
+
+        vision_encoder = None
+        img_transforms = None
+
+    # Move to device and set to eval mode
+    if vision_encoder is not None:
+        vision_encoder.to(device)
+        vision_encoder.eval()
+
+    if text_encoder is not None:
+        text_encoder.to(device)
+        text_encoder.eval()
+
+    return vision_encoder, img_transforms, text_encoder, tokenizer
 
 
-def get_tokenizer(model_name: str) -> AutoTokenizer:
-    """
-    Returns tokenizer according to the model given.
-
-    :param model: The model name. Available ['keep']
-    :type model: str
-
-    :return: The tokenizer
-    :rtype: tuple
-    """
-
-    if not isinstance(model_name, str):
-        raise TypeError(f"'model_name' must be a string, found {type(model_name)}")
-
-    # Get tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(
-        MODEL_DICT[model_name], trust_remote_code=True
-    )
-
-    return tokenizer
-
-
-def get_keep_patch_embeddings(vision_encoder, patch: Tensor) -> np.ndarray:
-    """
-    Generates the patch embedding using the KEEP model.
-    The embedding is returned as a numpy array
-
-    :param vision_encoder: The vision_encoder, we assume is a KEEP instance.
-    :param patch: The patch, as a torch.Tensor
-    :type patch: torch.Tensor
-    :return: The embedding of patch computed by KEEP
-    :rtype: np.ndarray
-    """
-
-    # TODO: Load image in C x H x W directly to avoid constant transpose
-    return vision_encoder(KEEP_TRANSFORMS(patch.float().unsqueeze(0))).cpu().numpy()
-
-
-def get_keep_report_embeddings(text_encoder, tokenized_report: str) -> np.ndarray:
-    """
-    Generates the report embedding using the KEEP model.
-    The embedding is returned as a numpy array
-
-    :param text_encoder: The text_encoder, we assume is a KEEP instance.
-    :param report: The report, a string.
-    :type report: str
-    :return: The embedding of report computed by KEEP
-    :rtype: np.ndarray
-    """
-
-    return text_encoder(tokenized_report).cpu().numpy()
-
-
-def get_wsi_llava_patch_embeddings(vision_encoder, patch: Tensor) -> np.ndarray:
-    """
-    Generates the patch embedding using the WSI-LLaVa model.
-    The embedding is returned as a numpy array
-
-    :param vision_encoder: The vision_encoder, we assume is a KEEP instance.
-    :param patch: The patch, as a torch.Tensor
-    :type patch: torch.Tensor
-    :return: The embedding of patch computed by WSI-LLaVa
-    :rtype: np.ndarray
-    """
-
-    # WSI-LLaVa needs patch to be a half (aka float16)
-    return (
-        vision_encoder(WSI_LLAVA_TRANSFORMS(patch).to(torch.float16).unsqueeze(0))
-        .cpu()
-        .numpy()
-    )
-
-
-def load_wsi_llava() -> Tuple[Any, Any]:
-    """
-    Loads WSI_LLaVa model
-
-    :return: Returns the tokenizer and the model, respectively
-    :rtype: Tuple[Any, Any]
-    """
-    tokenizer, wsi_llava, _, _ = load_pretrained_model(
-        model_path=MODEL_DICT["wsi_llava"],
-        model_base=None,
-        model_name="wsi-llava-v1.5-7b-e1",  # this is fixed, even though we are loading Lucas-yuc/wsi-llava-v1.5-7b-14
-        load_4bit=True,
-        device_map="auto",
-    )
-
-    return tokenizer, wsi_llava
-
-
-# Keep normalizes the vision features before returning the output, since we cant put a nn.functional in a Sequential
-# We declare a equivalent module to that
-class KEEPNormalize(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
+class CustomPRISMVision(torch.nn.Module):
+    def __init__(self, prism, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.image_resampler = prism.image_resampler
+        self.img_to_latents = prism.img_to_latents
 
     def forward(self, x):
-        return torch.nn.functional.normalize(x, dim=-1)
+        reprs = self.image_resampler(x)
+        image_embedding = self.img_to_latents(reprs["image_embedding"])
+
+        return image_embedding, reprs["image_latents"]
+
+
+class CustomPRISMText(torch.nn.Module):
+    def __init__(self, prism, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        self.text_encoder = prism.text_decoder
+        self.text_to_latents = prism.text_to_latents
+
+    def forward(self, input_ids, key_value_states):
+        decoder_out = self.text_encoder(
+            input_ids=input_ids, key_value_states=key_value_states
+        )
+        text_embedding = self.text_to_latents(decoder_out["text_embedding"])
+
+        return text_embedding
+
+
+# Mean pooling for a single global vector
+class MeanPooling(torch.nn.Module):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+    def forward(self, x):
+        return x.mean(dim=1)

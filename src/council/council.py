@@ -22,6 +22,45 @@ class MedCouncil:
 
         return
 
+    # TODO: Change for generate_wsi_llava_report
+    def generate_wsi_report(
+        wsi_llava, wsi_llava_tokenizer, projected_wsi_embeds, prompt_text
+    ):
+        # Format for Vicuna/LLaVA
+        # Using the standard prompt template
+        prompt_without_img = f"USER: {prompt_text}\nASSISTANT:"
+
+        # 2. Tokenize
+        # Ensure we include the BOS token (usually default)
+        input_res = wsi_llava_tokenizer(prompt_without_img, return_tensors="pt")
+        text_ids = input_res.input_ids.to("cuda:0")
+
+        with torch.no_grad():
+            # Get text embeddings
+            text_embeds = wsi_llava.get_model().embed_tokens(text_ids)
+
+        # Concatenate [WSI + Text]
+        inputs_embeds = torch.cat([projected_wsi_embeds, text_embeds], dim=1)
+
+        # Attention Mask must match the total length
+        attention_mask = torch.ones(
+            inputs_embeds.shape[:2], device="cuda:0", dtype=torch.long
+        )
+
+        # Generate - Bypassing the LLaVA NotImplementedError
+        # We call the base class (LlamaForCausalLM/PreTrainedModel) generate method
+        output_ids = super(type(wsi_llava), wsi_llava).generate(
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            max_new_tokens=512,
+            do_sample=True,
+            temperature=0.1,
+            pad_token_id=wsi_llava_tokenizer.pad_token_id,
+            eos_token_id=wsi_llava_tokenizer.eos_token_id,
+        )
+
+        return wsi_llava_tokenizer.decode(output_ids[0], skip_special_tokens=True)
+
     def generate_wsi_llava_report(
         self, prompt: str, patch_embeddings: torch.Tensor
     ) -> str:
@@ -55,7 +94,7 @@ class MedCouncil:
             pooled_region, _ = torch.max(region_slice, dim=0, keepdim=True)
             regional_features.append(pooled_region)
 
-        # Combine: (8, 576, 1024) -> Still small enough for VRAM!
+        # Combine: (8, 576, 1024)
         wsi_embedding = torch.cat(regional_features, dim=0).to(
             self.device, dtype=torch.float16
         )
