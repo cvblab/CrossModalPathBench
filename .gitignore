@@ -15,6 +15,7 @@ wheels/
 
 # Env files (unless specifically pushed)
 .env
+.secrets.baseline
 
 #For now
 notebooks/

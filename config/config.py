@@ -4,12 +4,13 @@ import logging
 import re
 import os
 
+import torch
 from torchvision import transforms
 from timm.data.constants import (
     IMAGENET_INCEPTION_MEAN,
     IMAGENET_INCEPTION_STD,
 )  # For MUSK model
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, ValidationInfo
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from huggingface_hub import login as hf_login
 
@@ -87,13 +88,41 @@ MODEL_DICT = {
     "medgemma": MEDGEMMA_REFERENCE,
 }
 
-
-NO_TEXT_EMBEDDING = ["virchow", "conch"]
+MP_MODELS = ["keep", "conch_titan", "virchow_prism", "gigapath", "musk", "wsi_llava"]
+NO_TEXT_EMBEDDING = [
+    "virchow",
+    "conch",
+    "prism",
+    "gigapath_patch",
+    "gigapath_slide",
+    "wsi_llava",
+    "medgemma",
+]
+NO_METADATA = ["wsi_llava"]
 MISSING_REPORT_VALUE = "unknown"
 
 # Tokenizers Max Length
 MUSK_TOKENIZER_MAX_LENGTH = 512  # DO NOT change this, if this is set to, for example, 1024, you will get a CUDA kernel error.
 TOKENIZER_MAX_LENGTH = 1024
+
+
+# https://github.com/facebookresearch/dinov2/blob/main/dinov2/data/transforms.py
+class MaybeToTensor(transforms.ToTensor):
+    """
+    Convert a ``PIL Image`` or ``numpy.ndarray`` to tensor, or keep as is if already a tensor.
+    """
+
+    def __call__(self, pic):
+        """
+        Args:
+            pic (PIL Image, numpy.ndarray or torch.tensor): Image to be converted to tensor.
+        Returns:
+            Tensor: Converted image.
+        """
+        if isinstance(pic, torch.Tensor):
+            return pic
+        return super().__call__(pic)
+
 
 # Patch Generator default Transforms
 PATCH_TRANSFORMS = transforms.Compose([transforms.ToTensor()])
@@ -102,16 +131,45 @@ KEEP_TRANSFORMS = transforms.Compose(
     [
         transforms.Resize(size=224, interpolation=transforms.InterpolationMode.BICUBIC),
         transforms.CenterCrop(size=(224, 224)),
-        transforms.ToTensor(),
+        MaybeToTensor(),
         transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
     ]
 )
 
+VIRCHOW_TRANSFORMS = transforms.Compose(
+    [
+        transforms.Resize(
+            size=224,
+            interpolation=transforms.InterpolationMode.BICUBIC,
+            max_size=None,
+            antialias=True,
+        ),
+        transforms.CenterCrop(size=(224, 224)),
+        MaybeToTensor(),
+        transforms.Normalize(
+            mean=(0.4850, 0.4560, 0.4060), std=(0.2290, 0.2240, 0.2250)
+        ),
+    ]
+)
+
+CONCH_TRANSFORMS = transforms.Compose(
+    [
+        transforms.Resize(
+            size=448,
+            interpolation=transforms.InterpolationMode.BILINEAR,
+            max_size=None,
+            antialias=True,
+        ),
+        transforms.CenterCrop(size=(448, 448)),
+        MaybeToTensor(),
+        transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+    ]
+)
 GIGAPATH_TRANSFORMS = transforms.Compose(
     [
         transforms.Resize(256, interpolation=transforms.InterpolationMode.BICUBIC),
         transforms.CenterCrop(224),
-        transforms.ToTensor(),
+        MaybeToTensor(),
         transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
     ]
 )
@@ -121,7 +179,7 @@ MUSK_TRANSFORMS = transforms.Compose(
     [
         transforms.Resize(384, interpolation=3, antialias=True),
         transforms.CenterCrop((384, 384)),
-        transforms.ToTensor(),
+        MaybeToTensor(),
         transforms.Normalize(mean=IMAGENET_INCEPTION_MEAN, std=IMAGENET_INCEPTION_STD),
     ]
 )
@@ -133,7 +191,7 @@ WSI_LLAVA_TRANSFORMS = transforms.Compose(
             size=336, interpolation=transforms.InterpolationMode.BICUBIC, antialias=True
         ),
         transforms.CenterCrop(size=(336, 336)),
-        transforms.ToTensor(),
+        MaybeToTensor(),
         transforms.Normalize(
             mean=(0.48145466, 0.4578275, 0.40821073),
             std=(0.26862954, 0.26130258, 0.27577711),
@@ -145,10 +203,11 @@ MEDGEMMA_TRANSFORMS = transforms.Compose(
     [
         transforms.Resize((896, 896)),
         transforms.CenterCrop(896),
-        transforms.ToTensor(),
+        MaybeToTensor(),
         transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
     ]
 )
+
 
 MODEL_PRIORITY = {
     "keep": 0,
@@ -175,9 +234,7 @@ class PipelineSettings(BaseSettings):
         default=None, alias="TCGA_DATAFRAME_PATH"
     )
     wsi_directory: Path | None = Field(default=None, alias="WSI_DIRECTORY_PATH")
-    report_dataframe: Path | None = Field(
-        default=None, alias="REPORT_DATAFRAME_CONTAINER_PATH"
-    )
+    report_dataframe: Path | None = Field(default=None, alias="REPORT_DATAFRAME_PATH")
     enable_observability: bool = Field(default=False, alias="ENABLE_OBSERVABILITY")
     exporter_port: int | None = Field(default=9090, alias="EXPORTER_PORT")
     bind_address: str | None = Field(default="0.0.0.0", alias="BIND_ADDRESS")  # nosec
@@ -292,3 +349,49 @@ class PipelineSettings(BaseSettings):
         if wsi_directory is not None:
             wsi_directory.mkdir(parents=True, exist_ok=True)
         return wsi_directory
+
+
+class MultiProcPipelineSettings(PipelineSettings):
+    models_to_use: List[str] = Field(alias="MODELS_TO_USE")
+    devices: List[str] = Field(alias="DEVICES")
+
+    @field_validator("models_to_use")
+    @classmethod
+    def parse_models(cls, models_to_use: List[str]) -> List[str]:
+        # keep, conch_titan, virchow_prism, gigapath, musk
+        # Remove whitespace and lowercase, to avoid case sensitive errors
+        models_to_use = [model.strip().lower() for model in models_to_use]
+
+        # Check if models are implemented, hashing in dictionary is faster than linear checking the keys
+        for model in models_to_use:
+            if model not in MP_MODELS:
+                logging.exception(
+                    f"model '{model}' is not implemented, available models are: {MP_MODELS}"
+                )
+                raise ValueError(
+                    f"model '{model}' is not implemented, available models are: {MP_MODELS}"
+                )
+
+        return models_to_use
+
+    @field_validator("devices")
+    @classmethod
+    def check_devices(cls, devices: List[str], info: ValidationInfo) -> List[str]:
+        pattern = re.compile(r"^cuda:\d+$")
+        for device in devices:
+            if not pattern.match(device):
+                raise ValueError(
+                    f"Invalid device format: '{device}'. "
+                    f"The format must match the pattern 'cuda:N' (e.g., cuda:0, cuda:1)."
+                )
+
+        # Ensure no duplicates (e.g., ["cuda:0", "cuda:0"])
+        if len(devices) != len(set(devices)):
+            raise ValueError("Duplicate devices found in the list.")
+
+        idx = 0
+        while len(devices) < len(info.data["models_to_use"]):
+            devices.append(devices[idx])
+            idx += 1
+
+        return devices

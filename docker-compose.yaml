@@ -1,0 +1,78 @@
+services:
+  pipeline_compose:
+    build: .
+    env_file:
+      - path: .env
+        required: true
+    container_name: pipeline
+    networks:
+      pipeline-net:
+        ipv4_address: 172.21.0.5
+    environment:
+      - PUSH_GATEWAY_URL=push_gateway:${PUSH_GATEWAY_PORT}
+    volumes:
+      - ${PIPELINE_STORE_LOCAL_PATH}:${PIPELINE_STORE_PATH}
+      - ${WSI_LLAVA_WEIGHTS_LOCAL_PATH}:${WSI_LLAVA_WEIGHTS_PATH}
+      - ${MUSK_TOKENIZER_LOCAL_PATH}:${MUSK_TOKENIZER_PATH}
+      - ${TCGA_DATAFRAME_LOCAL_PATH}:${TCGA_DATAFRAME_PATH}
+      - ${WSI_DIRECTORY_LOCAL_PATH}:${WSI_DIRECTORY_PATH}
+      - ${REPORT_DATAFRAME_LOCAL_PATH}:${REPORT_DATAFRAME_PATH}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    shm_size: '8gb'
+    command: uv run --frozen python generate_embeddings.py # Change this
+  push_gateway:
+    image: prom/pushgateway:v1.11.2
+    networks:
+      pipeline-net:
+        ipv4_address: 172.21.0.4
+    ports:
+      - "${PUSH_GATEWAY_PORT}:${PUSH_GATEWAY_PORT}"
+    depends_on:
+      - pipeline_compose
+  prometheus:
+    container_name: prometheus_pipeline_container
+    image: prom/prometheus:v3.8.1
+    ports:
+      - "9090:${PROMETHEUS_PORT}"
+    restart: unless-stopped
+    volumes:
+      - ./prometheus.yaml:/etc/prometheus/prometheus.yml
+      - ${PROMETHEUS_HOST_VOLUME_PATH}:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+    env_file:
+      - .env
+    networks:
+      pipeline-net:
+        ipv4_address: 172.21.0.2
+    depends_on:
+      - pipeline_compose
+  grafana:
+    container_name: grafana_pipeline_container
+    image: grafana/grafana:12.4.0-20252087470-ubuntu
+    ports:
+      - "3000:${GRAFANA_PORT}"
+    volumes:
+      - ${GRAFANA_HOST_VOLUME_PATH}:/var/lib/grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_SECURITY_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_SECURITY_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: ${GRAFANA_USERS_ALLOW_SIGN_UP}
+    env_file:
+      - .env
+    restart: unless-stopped
+    networks:
+      pipeline-net:
+        ipv4_address: 172.21.0.3
+    depends_on:
+      - pipeline_compose
+networks:
+  pipeline-net:

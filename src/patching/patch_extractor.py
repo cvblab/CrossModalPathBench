@@ -9,7 +9,7 @@ import os
 
 sys.path.append(str(Path(os.getcwd()).parent.parent))
 from src.utils.utils import check_contour, check_in_holes, isBlackPatch, isWhitePatch
-from config.config import PATCH_TRANSFORMS
+from config.config import MaybeToTensor
 
 from torch import cat as torch_cat
 from torchvision import transforms
@@ -21,7 +21,7 @@ class PatchExtractor:
         self,
         wsi: OpenSlide,
         patch_size: int,
-        img_transforms: transforms = None,
+        img_transforms: transforms = MaybeToTensor(),
         area_threshold: int = 10,
         hole_area_threshold: int = 16,
         max_holes: int = 8,
@@ -35,7 +35,7 @@ class PatchExtractor:
         :type wsi: OpenSlide
         :param patch_size: Patch size
         :type patch_size: int
-        :param img_transforms: Torchvision transforms to apply to an image (defaults to transforms.ToTensor())
+        :param img_transforms: Torchvision transforms to apply to an image (defaults to MaybeToTensor())
         :type: img_transforms: torchvision.transforms
         :param area_threshold: Area threshold to filter contours
         :type area_threshold: int
@@ -79,9 +79,7 @@ class PatchExtractor:
         # Attributes
         self.wsi = wsi
         self.patch_size = patch_size
-        self.img_transforms = (
-            PATCH_TRANSFORMS if img_transforms is None else img_transforms
-        )
+        self.img_transforms = img_transforms
         self.area_threshold = area_threshold
         self.hole_area_threshold = hole_area_threshold
         self.max_holes = max_holes
@@ -340,10 +338,6 @@ class PatchExtractor:
         """
         Generator that yields a batches of patches from a WSI
 
-        :param wsi: The WSI to extract patches from
-        :type wsi: openslide.Openslide
-        :param patch_size: Patch size
-        :type patch_size: int
         :param batch_size: Batch size (default = 32)
         :type batch_size: int
         :returns coords, patch: Coordinates and patch (shape B x C x H x W)
@@ -378,6 +372,7 @@ class PatchExtractor:
             except StopIteration:
                 # Yield the final partial batch if it exists
                 if patch_list:
+                    # Patches are already transformed
                     yield np.array(coords_list), torch_cat(patch_list)
 
                 break

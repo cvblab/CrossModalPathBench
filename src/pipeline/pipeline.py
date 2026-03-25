@@ -15,9 +15,13 @@ import src.models.models as model_utils
 import src.models.forwards as model_forwards
 
 from src.patching.patch_extractor import PatchExtractor
-from config.config import MODEL_DICT, NO_TEXT_EMBEDDING, MISSING_REPORT_VALUE
+from config.config import (
+    MODEL_DICT,
+    NO_TEXT_EMBEDDING,
+    NO_METADATA,
+    MISSING_REPORT_VALUE,
+)
 
-from src.utils.exceptions import EmptyHitList
 
 import torch
 from torch import from_numpy as torch_from_numpy
@@ -33,10 +37,12 @@ from prometheus_client import (
     Counter,
     push_to_gateway,
     CollectorRegistry,
+    ProcessCollector,
     Gauge,
 )
 
 
+# TODO: Add exception handling and check if paths exist
 class Pipeline:
     def __init__(
         self,
@@ -114,15 +120,21 @@ class Pipeline:
         if self.enable_observability:
             self.registry = CollectorRegistry()
 
-            self.wsi_counter = Counter(
-                name="wsi_counter",
-                documentation="The number of WSI processed so far",
+            self.tcga_counter = Counter(
+                name="tcga_counter",
+                documentation="The number of TCGA WSI processed so far",
                 registry=self.registry,
             )
 
-            self.report_counter = Counter(
-                name="report_counter",
-                documentation="The number of reports processed so far",
+            self.model_wsi_counter = Counter(
+                name="model_wsi_counter",
+                documentation="The number of models that have processed all WSIs at wsi_directory",
+                registry=self.registry,
+            )
+
+            self.model_counter_report_df = Counter(
+                name="model_counter_report_df",
+                documentation="The number of models that have processed isolated reports",
                 registry=self.registry,
             )
 
@@ -132,9 +144,15 @@ class Pipeline:
                 registry=self.registry,
             )
 
+            self.step = Gauge(
+                name="pipeline_step",
+                documentation="Pipeline step (0 - TCGA, 1 - wsi_directory, 2 - report dataframe)",
+                registry=self.registry,
+            )
+
             self.status = Gauge(
                 name="pipeline_status",
-                documentation="Pipeline status (0 - Download, 1 - Processing, 2 - Finished)",
+                documentation="Pipeline status (0 - Building, 1 - Download, 2 - Processing, 3 - Finished)",
                 registry=self.registry,
             )
 
@@ -146,12 +164,16 @@ class Pipeline:
                 registry=self.registry,
             )
             logging.info(f"Metrics server started on {exporter_port}")
+            ProcessCollector(registry=self.registry)
+            self.status.set(0)
+
         else:
             self.registry = None
-            self.wsi_counter = None
-            self.report_counter = None
-            self.pipeline_finished = None
+            self.tcga_counter = None
+            self.model_wsi_counter = None
+            self.model_counter_report_df = None
             self.error_counter = None
+            self.status = None
             self.push_gateway_url = None
             self.push_gateway_job = None
             self.info = None
@@ -169,7 +191,6 @@ class Pipeline:
         """
         # Attempt to download WSI in a temporary storage. Since there can be errors when downloading
         # we have max_retries parameters
-        # TODO: Add requests.Session() when parallelizing
         for retry in range(1, self.max_retries + 1):
             # Attempt download
             try:
@@ -191,9 +212,9 @@ class Pipeline:
                 return True
 
             # We catch any error, but don't stop pipeline
-            except EmptyHitList as ehl:
+            except ValueError as ve:
                 logging.error(
-                    f"Empty hit list when downloading WSI {slide_id}, skipping - Details: {ehl}"
+                    f"Empty hit list when downloading WSI {slide_id}, skipping - Details: {ve}"
                 )
 
                 # Stop retrying
@@ -210,8 +231,6 @@ class Pipeline:
 
                 # Before re attempting the download, we wait some time
                 time.sleep(30 * retry)
-
-                # TODO: Prometheus Export status = 'retrying'
                 continue
 
             except Exception as e:
@@ -237,19 +256,6 @@ class Pipeline:
         Creates store paths for coords, patch embeddings and report_embeddings
         """
 
-        # Make folders for TITAN, PRISM and Gigapath separately
-        for slide_model in ["titan", "prism", "gigapath_slide"]:
-            os.makedirs(
-                os.path.join(self.store_path, "slide_embeddings", slide_model),
-                exist_ok=True,
-            )
-
-        # For PRISM, we save two things, the embeddings and the latents
-        os.makedirs(
-            os.path.join(self.store_path, "slide_embeddings", "prism", "slide_latents"),
-            exist_ok=True,
-        )
-
         # Patch embeddings and coords
         for patch_size in self.patch_sizes:
             # e.g. 256x256
@@ -264,13 +270,41 @@ class Pipeline:
                 "conch",
                 "keep",
                 "musk",
-                "wsi_llava",
                 "gigapath_patch",
             ]:
                 os.makedirs(
                     os.path.join(self.store_path, "patch_embeddings", model, patch_str),
                     exist_ok=True,
                 )
+
+            # Make folders for TITAN, PRISM and Gigapath separately
+            for model in ["titan", "gigapath_slide"]:
+                os.makedirs(
+                    os.path.join(self.store_path, "slide_embeddings", model, patch_str),
+                    exist_ok=True,
+                )
+
+            # For PRISM, we save two things, the embeddings and the latents
+            os.makedirs(
+                os.path.join(
+                    self.store_path,
+                    "slide_embeddings",
+                    "prism",
+                    "slide_embedding",
+                    patch_str,
+                ),
+                exist_ok=True,
+            )
+            os.makedirs(
+                os.path.join(
+                    self.store_path,
+                    "slide_embeddings",
+                    "prism",
+                    "slide_latents",
+                    patch_str,
+                ),
+                exist_ok=True,
+            )
 
         # Report (text) embeddings
         for model in ["titan", "prism", "keep", "musk", "wsi_llava"]:
@@ -284,6 +318,7 @@ class Pipeline:
             os.path.join(self.store_path, "temp"),
             exist_ok=True,
         )
+
         return
 
     def embed_img(self, vision_encoder, patch: torch.Tensor, device: str):
@@ -309,6 +344,10 @@ class Pipeline:
             **tokenized_text,  # Unpack kwargs
         )
 
+    @staticmethod
+    def dummy_return_none(*args, **kwargs):
+        return None
+
     def set_function_references(self, model_name: str) -> None:
         """
         Sets the embedding and tokenizing functions depending on the model
@@ -325,26 +364,26 @@ class Pipeline:
 
         elif model_name == "conch":
             self.img_embedding_function = model_forwards.get_patch_embeddings
-            self.tokenizing_function = lambda *args: (
-                None
+            self.tokenizing_function = (
+                self.dummy_return_none
             )  # CONCH doesn't have tokenizer
-            self.report_embedding_function = lambda *args: (
-                None
+            self.report_embedding_function = (
+                self.dummy_return_none
             )  # CONCH doesn't have text encoder
 
         elif model_name == "virchow":
             self.img_embedding_function = model_forwards.get_virchow_patch_embeddings
-            self.tokenizing_function = lambda *args: (
-                None
+            self.tokenizing_function = (
+                self.dummy_return_none
             )  # Virchow doesn't have tokenizer
-            self.report_embedding_function = lambda *args: (
-                None
+            self.report_embedding_function = (
+                self.dummy_return_none
             )  # Virchow doesn't have text encoder
 
         elif model_name == "gigapath_patch":
             self.img_embedding_function = model_forwards.get_gigapath_patch_embeddings
-            self.tokenizing_function = lambda *args: None
-            self.report_embedding_function = lambda *args: None
+            self.tokenizing_function = self.dummy_return_none
+            self.report_embedding_function = self.dummy_return_none
 
         elif model_name == "musk":
             self.img_embedding_function = model_forwards.get_musk_patch_embeddings
@@ -363,11 +402,11 @@ class Pipeline:
 
         elif model_name == "gigapath_slide":
             self.img_embedding_function = model_forwards.get_gigapath_slide_embedding
-            self.tokenizing_function = lambda *args: None
-            self.report_embedding_function = lambda *args: None
+            self.tokenizing_function = self.dummy_return_none
+            self.report_embedding_function = self.dummy_return_none
 
         elif model_name == "wsi_llava":
-            self.img_embedding_function = lambda *args: None
+            self.img_embedding_function = self.dummy_return_none
             self.tokenizing_function = model_forwards.wsi_llava_tokenize
             self.report_embedding_function = (
                 model_forwards.get_wsi_llava_text_embeddings
@@ -392,54 +431,73 @@ class Pipeline:
         """
         Processes the embeddings for PRISM.
         WARNING: Prism requires the virchow2 patch latents to compute a text embedding.
-        If you don't have patch embedding and you only have a report, you can't use this function
+
+        If you don't have patch embeddings and you only have a report, you can't use this function.
+        If you are using this function then slide_id must match the path:
+        ...store_path/slide_embeddings/prism/slide_latents/slide_id
+        To correct take the slide latents that match the report
         """
 
-        # Load patch embeddings
-        patch_embeddings = torch_from_numpy(
-            np.load(
-                os.path.join(  # PRISM needs Virchow2 embeddings
-                    self.store_path,
-                    "patch_embeddings",
-                    "virchow",
-                    patch_str,
-                    slide_id + ".npy",
+        if vision_encoder is not None:
+            # Load patch embeddings
+            patch_embeddings = torch_from_numpy(
+                np.load(
+                    os.path.join(  # PRISM needs Virchow2 embeddings
+                        self.store_path,
+                        "patch_embeddings",
+                        "virchow",
+                        patch_str,
+                        slide_id + ".npy",
+                    )
                 )
             )
-        )
 
-        # Get slide embedding
-        slide_embedding, slide_latents = self.img_embedding_function(
-            vision_encoder, device, patch_embeddings
-        )
+            # Get slide embedding
+            slide_embedding, slide_latents = self.img_embedding_function(
+                vision_encoder, device, patch_embeddings
+            )
 
-        # Save both
-        np.save(
-            file=os.path.join(
-                self.store_path,
-                "slide_embeddings",
-                "prism",
-                "slide_embedding",
-                slide_id,
-            ),
-            arr=slide_embedding,
-        )
+            # Save both
+            np.save(
+                file=os.path.join(
+                    self.store_path,
+                    "slide_embeddings",
+                    "prism",
+                    "slide_embedding",
+                    patch_str,
+                    slide_id,
+                ),
+                arr=slide_embedding,
+            )
 
-        np.save(
-            file=os.path.join(
-                self.store_path,
-                "slide_embeddings",
-                "prism",
-                "slide_latents",
-                slide_id,
-            ),
-            arr=slide_latents,
-        )
+            np.save(
+                file=os.path.join(
+                    self.store_path,
+                    "slide_embeddings",
+                    "prism",
+                    "slide_latents",
+                    patch_str,
+                    slide_id,
+                ),
+                arr=slide_latents,
+            )
 
-        # Add to metadata
-        self.metadata["prism"].append(slide_embedding.shape)
+            # Add to metadata
+            self.metadata["prism"].append(slide_embedding.shape)
 
         if text_encoder is not None:
+            slide_latents = torch_from_numpy(
+                np.load(
+                    file=os.path.join(
+                        self.store_path,
+                        "slide_embeddings",
+                        "prism",
+                        "slide_latents",
+                        slide_id + ".npy",
+                    )
+                )
+            )
+
             # Tokenize
             tokenized_text = self.tokenizing_function(report, tokenizer, device)
 
@@ -447,9 +505,7 @@ class Pipeline:
             report_embedding = self.report_embedding_function(
                 text_encoder,
                 input_ids=tokenized_text["input_ids"],
-                patch_latents=torch_from_numpy(slide_latents).to(
-                    device
-                ),  # img_embedding_function returns numpy
+                patch_latents=slide_latents.to(device),
             )
 
             # Save report
@@ -458,7 +514,7 @@ class Pipeline:
                     self.store_path,
                     "report_embeddings",
                     "prism",
-                    slide_id + "_report",
+                    slide_id,
                 ),
                 arr=report_embedding,
             )
@@ -512,6 +568,7 @@ class Pipeline:
                     self.store_path,
                     "slide_embeddings",
                     "titan",
+                    patch_str,
                     slide_id,
                 ),
                 arr=slide_embedding,
@@ -535,7 +592,7 @@ class Pipeline:
                     self.store_path,
                     "report_embeddings",
                     "titan",
-                    slide_id + "_report",
+                    slide_id,
                 ),
                 arr=report_embedding,
             )
@@ -579,6 +636,7 @@ class Pipeline:
                 self.store_path,
                 "slide_embeddings",
                 "gigapath_slide",
+                patch_str,
                 slide_id,
             ),
             arr=slide_embedding,
@@ -603,7 +661,7 @@ class Pipeline:
             ):
                 # Attempt download
                 if self.enable_observability:
-                    self.status.set(0)
+                    self.status.set(1)
                 continue_loop = self.attempt_download(slide_id)
 
                 if not continue_loop:
@@ -625,7 +683,7 @@ class Pipeline:
                     continue
 
                 if self.enable_observability:
-                    self.status.set(1)
+                    self.status.set(2)
 
                 # Add slide to index of metadata
                 self.metadata_index.append(slide_id)
@@ -661,9 +719,6 @@ class Pipeline:
                                 ),
                                 arr=report_embedding,
                             )
-
-                            if self.report_counter is not None:
-                                self.report_counter.inc(1)
 
                     # Generate patches and embed
                     for patch_size in tqdm(
@@ -773,8 +828,8 @@ class Pipeline:
                 os.remove(path=os.path.join(self.store_path, "temp", slide_id + ".svs"))
 
                 # If we enabled observability, export 1 more WSI processed
-                if self.wsi_counter is not None:
-                    self.wsi_counter.inc(1)
+                if self.tcga_counter is not None:
+                    self.tcga_counter.inc(1)
 
                 # Also, log info
                 logging.info(
@@ -782,8 +837,6 @@ class Pipeline:
                 )
         return
 
-    # TODO: if files are repaired, it should also be deleted once it is processed, but the loop structure doesn't allow it
-    # Here we optimize memory because we do model -> all WSIs but if we do WSI -> all models we could do that at the cost of read I/O operations
     def _process_wsi_directory(self):
         """
         Processes the wsi_directory
@@ -796,6 +849,12 @@ class Pipeline:
                     total=len(self.models_to_use),
                 )
             ):
+                # Special case: WSI LLaVa uses gigapath embeddings, we don't extract anything from this model here
+                if model_name == "wsi_llava":
+                    if self.model_wsi_counter is not None:
+                        self.model_wsi_counter.inc(1)
+                    continue
+
                 logging.info(f"Current model {model_name}")
 
                 # Load model
@@ -853,8 +912,6 @@ class Pipeline:
                             f"Index: {idx + 1}, current model {model_name}, patch_size {patch_str}"
                         )
 
-                        # TODO: This raises an error, handle prism and titan when only reports
-                        # maybe give csv matching slide_id with report
                         if model_name == "prism":
                             self.process_prism(
                                 vision_encoder,
@@ -932,14 +989,14 @@ class Pipeline:
                         # Add to metadata
                         self.metadata[model_name].append(patch_embedding_list.shape)
 
-                # If we enabled observability, export 1 more WSI processed
-                if self.wsi_counter is not None:
-                    self.wsi_counter.inc(1)
+                    # Also, log info
+                    logging.info(
+                        f"WSI {wsi_path} processed for model {model_name}: ({idx + 1} / {len(os.listdir(self.wsi_directory))})"
+                    )
 
-                # Also, log info
-                logging.info(
-                    f"WSI {wsi_path} processed for model {model_name}: ({idx + 1} / {len(os.listdir(self.wsi_directory)) + 1})"
-                )
+                    # If the file was repaired, it was stored here, we remove it
+                    if os.path.exists(os.path.join(self.store_path, "temp", wsi_path)):
+                        os.remove(os.path.join(self.store_path, "temp", wsi_path))
 
                 # Delete models to free memory
                 del vision_encoder
@@ -948,11 +1005,15 @@ class Pipeline:
                 gc.collect()
                 cuda_empty_cache()
 
-            # Add slides to metadata
-            self.metadata_index.extend(os.listdir(self.wsi_directory))
+                # If we enabled observability, export 1 more WSI processed
+                if self.model_wsi_counter is not None:
+                    self.model_wsi_counter.inc(1)
+
+        # Add slides to metadata
+        self.metadata_index.extend(os.listdir(self.wsi_directory))
+
         return
 
-    # TODO: Fix this function
     def _process_report_dataframe(self):
         """
         Processes the report_dataframe
@@ -961,6 +1022,8 @@ class Pipeline:
             for model_name in self.models_to_use:
                 # Some models don't have text encoders, or simply, we don't want text embeddings from them
                 if model_name in NO_TEXT_EMBEDDING:
+                    if self.model_counter_report_df is not None:
+                        self.model_counter_report_df.inc(1)
                     continue
 
                 # Load model
@@ -975,8 +1038,6 @@ class Pipeline:
                     self.report_dataframe["report_id"].values,
                     self.report_dataframe["report"],
                 ):
-                    # TODO: Optimize this add report_only to set_function_reference
-                    # PRISM is a special case, if there is no matching report_id == slide_id skip it
                     if model_name == "prism":
                         self.process_prism(
                             None,
@@ -1001,24 +1062,35 @@ class Pipeline:
                             self.device,
                         )
                         continue
+
                     # Get report embedding and save it
                     report_embedding = self.embed_report(
                         model_name, text_encoder, tokenizer, report, self.device
                     )
 
-                    if report_embedding is None:
-                        print(f"DEBUG None {model_name}")
-                    np.save(
-                        file=os.path.join(
-                            self.store_path, "report_embeddings", model_name, report_id
-                        ),
-                        arr=report_embedding,
-                    )
+                    if report_embedding is not None:
+                        np.save(
+                            file=os.path.join(
+                                self.store_path,
+                                "report_embeddings",
+                                model_name,
+                                report_id,
+                            ),
+                            arr=report_embedding,
+                        )
 
-                # TODO: Instead of report_counter it must be model_counter
-                # If we enabled observability, export 1 more report processed
-                if self.report_counter is not None:
-                    self.report_counter.inc(1)
+                logging.info(f"All reports for model {model_name} processed")
+
+                # Delete models to free memory
+                del text_encoder
+
+                # Garbage collector and cache
+                gc.collect()
+                cuda_empty_cache()
+
+                # If we enabled observability, export 1 more model processed
+                if self.model_counter_report_df is not None:
+                    self.model_counter_report_df.inc(1)
 
         return
 
@@ -1032,29 +1104,33 @@ class Pipeline:
 
         # TODO: Improve Metadata gathering
         self.metadata = {
-            model: [] for model in self.models_to_use if model != "wsi_llava"
+            model: [] for model in self.models_to_use if model not in NO_METADATA
         }
         self.metadata_index = []
 
         if self.tcga_wsi_report_dataframe is not None:
-            # if self.enable_observability:
-            # self.info.info({"step": "TCGA"})
+            if self.enable_observability:
+                self.step.set(0)
 
             self._process_tcga()
 
         if self.wsi_directory is not None:
-            # if self.enable_observability:
-            # self.info.info({"step": "Directory"})
+            if self.enable_observability:
+                self.step.set(1)
+                self.status.set(2)
 
             self._process_wsi_directory()
 
         if self.report_dataframe is not None:
-            raise NotImplementedError("not yet implemented")
+            if self.enable_observability:
+                self.step.set(2)
+                self.status.set(2)
+
             self._process_report_dataframe()
 
         # Prometheus doesn't have time to scrape the pipeline finishing, we push to gateway
         if self.enable_observability:
-            self.status.set(2)
+            self.status.set(3)
 
             if self.push_gateway_url is not None and self.push_gateway_job is not None:
                 push_to_gateway(

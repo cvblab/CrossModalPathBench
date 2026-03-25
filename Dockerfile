@@ -38,10 +38,7 @@ COPY . .
 # Monkey patch gigapath
 RUN cp ./monkey_patch/slide_encoder.py .venv/lib/python3.12/site-packages/gigapath/slide_encoder.py
 
-# Persistent volume for pipeline results
-VOLUME /pipeline_storage
-
 # Finally test the imports
 RUN ["/pipeline/.venv/bin/python", "-m", "pytest", "tests/test_imports.py", "-v", "-s"]
 
-CMD ["uv", "run", "python", "generate_embeddings.py"]
+CMD ["/bin/bash"]

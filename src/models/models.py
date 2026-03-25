@@ -8,9 +8,12 @@ from config.config import (
     VIRCHOW_HASH,
     GIGAPATH_REFERENCE,
     GIGAPATH_HASH,
+    WSI_LLAVA_TRANSFORMS,
 )
 from config.config import (
     KEEP_TRANSFORMS,
+    VIRCHOW_TRANSFORMS,
+    CONCH_TRANSFORMS,
     GIGAPATH_TRANSFORMS,
     MUSK_TRANSFORMS,
     MUSK_TOKENIZER_PATH,
@@ -28,8 +31,6 @@ from transformers import (
 from torchvision.transforms import transforms
 
 import timm
-from timm.data import resolve_data_config
-from timm.data.transforms_factory import create_transform
 from timm.layers import SwiGLUPacked
 
 from transformers import XLMRobertaTokenizer
@@ -147,7 +148,8 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
             revision=HASH_DICT[model_name],
         )
 
-        vision_encoder, img_transforms = conch.return_conch()
+        vision_encoder, _ = conch.return_conch()
+        img_transforms = CONCH_TRANSFORMS
 
         # CONCH does not have text encoder
         text_encoder, tokenizer = None, None
@@ -176,9 +178,7 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
             )
             vision_encoder.load_state_dict(fix_state_dict(state_dict), strict=True)
 
-        img_transforms = create_transform(
-            **resolve_data_config(vision_encoder.pretrained_cfg, model=vision_encoder)
-        )
+        img_transforms = VIRCHOW_TRANSFORMS
 
         # Virchow2 does not have text encoder
         text_encoder, tokenizer = None, None
@@ -190,12 +190,16 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
         state_dict = timm.models.load_state_dict_from_hf(
             f"prov-gigapath/prov-gigapath@{GIGAPATH_HASH}"
         )
-        vision_encoder.load_state_dict(fix_state_dict(state_dict), strict=True)
-        img_transforms = GIGAPATH_TRANSFORMS
 
+        try:
+            vision_encoder.load_state_dict(fix_state_dict(state_dict), strict=True)
+        except Exception:
+            vision_encoder.load_state_dict(state_dict, strict=True)
+
+        img_transforms = GIGAPATH_TRANSFORMS
         text_encoder, tokenizer = None, None
 
-    # TODO: musk_utils cannot handle a revision hash, monkey patch that
+    # TODO: musk_utils cannot handle a revision hash, monkey patch that?
     elif model_name == "musk":
         vision_encoder = timm.create_model("musk_large_patch16_384")
         musk_utils.load_model_and_may_interpolate(
@@ -253,7 +257,7 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
         text_encoder = wsi_llava.model
 
         vision_encoder = None
-        img_transforms = None
+        img_transforms = WSI_LLAVA_TRANSFORMS
 
     # Move to device and set to eval mode
     if vision_encoder is not None:
