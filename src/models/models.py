@@ -9,6 +9,7 @@ from config.config import (
     GIGAPATH_REFERENCE,
     GIGAPATH_HASH,
     WSI_LLAVA_TRANSFORMS,
+    HISTGEN_DINO_TRANSFORMS,
 )
 from config.config import (
     KEEP_TRANSFORMS,
@@ -18,8 +19,11 @@ from config.config import (
     MUSK_TRANSFORMS,
     MUSK_TOKENIZER_PATH,
 )
-from src.utils.utils import fix_state_dict, get_slide_grids
+from src.utils.utils import fix_state_dict, get_slide_grids, fix_dino_state_dict
 from llava.model.builder import load_pretrained_model
+from HistGen.dinov2.vision_transformer import DinoVisionTransformer
+from HistGen.dinov2.layers import MemEffAttention, NestedTensorBlock as Block
+from functools import partial
 
 import torch
 from torch.nn import Sequential
@@ -197,6 +201,32 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
             vision_encoder.load_state_dict(state_dict, strict=True)
 
         img_transforms = GIGAPATH_TRANSFORMS
+        text_encoder, tokenizer = None, None
+
+    elif model_name == "histgen_dino":
+        vision_encoder = DinoVisionTransformer(
+            patch_size=14,
+            embed_dim=1024,
+            depth=24,
+            num_heads=16,
+            mlp_ratio=4,
+            block_fn=partial(Block, attn_class=MemEffAttention),
+            img_size=224,
+            init_values=1.0e-05,
+            ffn_layer="swiglufused",
+            block_chunks=4,
+            qkv_bias=True,
+            proj_bias=True,
+            ffn_bias=True,
+        )
+
+        # Get weights and fix the keys
+        state_dict = torch.load(MODEL_DICT[model_name], map_location="cpu")["teacher"]  # nosec
+        state_dict = fix_dino_state_dict(state_dict)
+
+        vision_encoder.load_state_dict(state_dict, strict=True)
+
+        img_transforms = HISTGEN_DINO_TRANSFORMS
         text_encoder, tokenizer = None, None
 
     # TODO: musk_utils cannot handle a revision hash, monkey patch that?

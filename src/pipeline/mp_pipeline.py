@@ -266,6 +266,7 @@ class MultiProcessPipeline:
                 "conch",
                 "keep",
                 "musk",
+                "histgen_dino",
                 "gigapath_patch",
             ]:
                 os.makedirs(
@@ -756,6 +757,51 @@ class MultiProcessPipeline:
         return
 
     @staticmethod
+    def process_histgen_dino(
+        device: str, receiver_queue: torch_mp.Queue, sender_queue: torch_mp.Queue
+    ):
+
+        # Load model
+        vision_encoder, img_transforms, _, _ = model_utils.load_model(
+            "histgen_dino", device
+        )
+
+        patch_embedding_list = []
+        with torch.no_grad():
+            while True:
+                # Get batch of patches
+                batch = receiver_queue.get(block=True)
+
+                # If we receive None, we stop
+                if batch is None:
+                    return
+
+                batch = batch[0]
+
+                # If we receive a string it means the main processes ran out of images, the string received is the text report
+                # we embed it and save both
+                if isinstance(batch, str):
+                    # Convert to numpy
+                    if len(patch_embedding_list) > 0:
+                        patch_embedding_list = np.concatenate(
+                            patch_embedding_list, axis=0
+                        )
+
+                    sender_queue.put(patch_embedding_list, block=True)
+
+                    patch_embedding_list = []
+                    continue
+
+                # Transform to tensor and forward
+                batch = img_transforms(batch)
+                patch_embeddings = model_forwards.get_patch_embeddings(
+                    vision_encoder, batch, device
+                )
+                patch_embedding_list.append(patch_embeddings)
+
+        return
+
+    @staticmethod
     def process_wsi_llava(
         device: str, receiver_queue: torch_mp.Queue, sender_queue: torch_mp.Queue
     ):
@@ -874,6 +920,8 @@ class MultiProcessPipeline:
                         sender_queue.put((coords_list, patch_size), block=True)
                     elif key == "musk":
                         sender_queue.put((report,), block=True)
+                    elif key == "histgen_dino":
+                        sender_queue.put(("save"), block=True)
 
                 # Now we receive the embeddings, and save them, depending on what each model outputs
                 for key, receive_queue in self.receive_queues_dict.items():
@@ -1050,6 +1098,21 @@ class MultiProcessPipeline:
                             arr=report_embedding,
                         )
 
+                    elif key == "histgen_dino":
+                        patch_embeddings = receive_queue.get(block=True)
+
+                        # Save embeddings
+                        np.save(
+                            file=os.path.join(
+                                self.store_path,
+                                "patch_embeddings",
+                                "histgen_dino",
+                                patch_str,
+                                slide_id,
+                            ),
+                            arr=patch_embeddings,
+                        )
+
                     logging.info(
                         f"DONE: Index: {idx + 1}, model {key}, patch_size {patch_str}"
                     )
@@ -1148,6 +1211,8 @@ class MultiProcessPipeline:
                         sender_queue.put((coords_list, patch_size), block=True)
                     elif key == "musk":
                         sender_queue.put(("save",), block=True)
+                    elif key == "histgen_dino":
+                        sender_queue.put(("save"), block=True)
 
                 # Now we receive the embeddings, and save them, depending on what each model outputs
                 for key, receive_queue in self.receive_queues_dict.items():
@@ -1272,6 +1337,21 @@ class MultiProcessPipeline:
                                 self.store_path,
                                 "patch_embeddings",
                                 "musk",
+                                patch_str,
+                                ".".join(wsi_path.split(".")[:-1]),
+                            ),
+                            arr=patch_embeddings,
+                        )
+
+                    elif key == "histgen_dino":
+                        patch_embeddings = receive_queue.get(block=True)
+
+                        # Save embeddings
+                        np.save(
+                            file=os.path.join(
+                                self.store_path,
+                                "patch_embeddings",
+                                "histgen_dino",
                                 patch_str,
                                 ".".join(wsi_path.split(".")[:-1]),
                             ),
@@ -1469,18 +1549,29 @@ class MultiProcessPipeline:
                         self.receive_queues_dict[model],
                     ),
                 )
+            elif model == "histgen_dino":
+                p = torch_mp.Process(
+                    target=self.process_histgen_dino,
+                    args=(
+                        self.devices[i],
+                        self.sender_queues_dict[model],
+                        self.receive_queues_dict[model],
+                    ),
+                )
             else:
                 continue
 
             p.start()
             processes.append(p)
 
+        # Process TCGA
         if self.tcga_wsi_report_dataframe is not None:
             if self.enable_observability:
                 self.step.set(0)
 
             self._process_tcga()
 
+        # Process WSI Directory
         if self.wsi_directory is not None:
             if self.enable_observability:
                 self.step.set(1)
@@ -1502,6 +1593,8 @@ class MultiProcessPipeline:
             p.start()
             processes.append(p)
 
+        # TODO: Join processes that do not have a text encoder to avoid having them sitting idly
+        # before processing report dataframe
         if self.report_dataframe is not None:
             if self.enable_observability:
                 self.step.set(2)

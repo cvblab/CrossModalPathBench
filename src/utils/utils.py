@@ -185,6 +185,19 @@ def fix_state_dict(state_dict):
     return new_state_dict
 
 
+def fix_dino_state_dict(state_dict):
+    """
+    Changes the keys of the modified DINOv2 checkpoint, taken from HistGen official repo.
+    """
+    new_state_dict = {}
+    for k, v in state_dict.items():
+        if "backbone" in k:
+            k = ".".join(k.split(".")[1:])
+            new_state_dict[k] = v
+
+    return new_state_dict
+
+
 def get_slide_grids(coords: np.ndarray, patch_stride: int) -> int:
     """
     Computes the parameter slide_ngrids for prov-gigapath so that RAM memory doesn't crash

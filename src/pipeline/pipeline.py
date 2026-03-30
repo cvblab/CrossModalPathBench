@@ -271,6 +271,7 @@ class Pipeline:
                 "keep",
                 "musk",
                 "gigapath_patch",
+                "histgen_dino",
             ]:
                 os.makedirs(
                     os.path.join(self.store_path, "patch_embeddings", model, patch_str),
@@ -385,6 +386,11 @@ class Pipeline:
             self.tokenizing_function = self.dummy_return_none
             self.report_embedding_function = self.dummy_return_none
 
+        elif model_name == "histgen_dino":
+            self.img_embedding_function = model_forwards.get_patch_embeddings
+            self.tokenizing_function = self.dummy_return_none
+            self.report_embedding_function = self.dummy_return_none
+
         elif model_name == "musk":
             self.img_embedding_function = model_forwards.get_musk_patch_embeddings
             self.tokenizing_function = model_forwards.musk_tokenize
@@ -493,6 +499,7 @@ class Pipeline:
                         "slide_embeddings",
                         "prism",
                         "slide_latents",
+                        patch_str,
                         slide_id + ".npy",
                     )
                 )

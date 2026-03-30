@@ -18,6 +18,7 @@ INPUT_SHAPES = {
     "virchow": (1, 3, 224, 224),
     "conch": (1, 3, 224, 224),
     "gigapath_patch": (1, 3, 224, 224),
+    "histgen_dino": (1, 3, 224, 224),
     "titan": (1, 768),
     "prism": (1, 2560),
     "gigapath_slide": (1, 1536),
@@ -29,6 +30,7 @@ VISION_OUTPUT_SHAPES = {
     "virchow": (1, 2560),
     "conch": (1, 768),
     "gigapath_patch": (1, 1536),
+    "histgen_dino": (1, 1024),
     "titan": (1, 768),
     "prism": (1, 5120),
     "gigapath_slide": (1, 576, 768),
@@ -66,7 +68,6 @@ def test_model(model_name):
         )
 
     else:
-        # Check if we can load the model
         vision_encoder, _, text_encoder, tokenizer = load_model(model_name, device)
 
     if model_name == "keep":
@@ -89,6 +90,11 @@ def test_model(model_name):
 
     elif model_name == "gigapath_patch":
         vision_output = model_forwards.get_gigapath_patch_embeddings(
+            vision_encoder, random_patch, device
+        )
+
+    elif model_name == "histgen_dino":
+        vision_output = model_forwards.get_patch_embeddings(
             vision_encoder, random_patch, device
         )
 

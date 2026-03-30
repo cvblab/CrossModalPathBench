@@ -55,6 +55,13 @@ override-dependencies = [
 musk = { git = "https://github.com/lilab-stanford/MUSK" }
 gigapath = { git = "https://github.com/prov-gigapath/prov-gigapath/" }
 
+[tool.ruff]
+exclude = [
+    "HistGen",
+    "llava",
+    "monkey_patch",
+]
+
 [tool.bandit]
 exclude_dirs = [
     ".venv",
@@ -67,5 +74,6 @@ exclude_dirs = [
     ".env",
     "__pycache__",
     "tests",
-    "llava"
+    "llava",
+    "HistGen",
 ]

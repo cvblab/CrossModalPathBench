@@ -7,17 +7,20 @@ import torch.multiprocessing as torch_mp
 import logging
 
 if __name__ == "__main__":
-    # Parse arguments
-    mp_settings = MultiProcPipelineSettings()
-    print(mp_settings.models_to_use, mp_settings.devices)
-    torch_mp.set_start_method("spawn")
-
     # Setup logging
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         handlers=[logging.StreamHandler(sys.stdout)],
     )
+
+    # Parse arguments
+    try:
+        mp_settings = MultiProcPipelineSettings()
+        torch_mp.set_start_method("spawn")
+        logging.info("Arguments correctly parsed")
+    except Exception as e:
+        logging.critical(f"Configuration error {e}")
 
     mpp = MultiProcessPipeline(
         # Required
