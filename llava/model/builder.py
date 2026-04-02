@@ -24,8 +24,8 @@ from transformers import (
     BitsAndBytesConfig,
 )
 import torch
-from llava_mod.model import *
-from llava_mod.constants import (
+from llava.model import *
+from llava.constants import (
     DEFAULT_IMAGE_PATCH_TOKEN,
     DEFAULT_IM_START_TOKEN,
     DEFAULT_IM_END_TOKEN,

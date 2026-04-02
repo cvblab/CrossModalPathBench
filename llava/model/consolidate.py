@@ -7,8 +7,8 @@ import argparse
 
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
-from llava_mod.model import *
-from llava_mod.model.utils import auto_upgrade
+from llava.model import *
+from llava.model.utils import auto_upgrade
 
 
 def consolidate_ckpt(src_path, dst_path):

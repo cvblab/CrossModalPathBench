@@ -21,7 +21,7 @@ import torch.nn as nn
 from .multimodal_encoder.builder import build_vision_tower
 from .multimodal_projector.builder import build_vision_projector
 
-from llava_mod.constants import (
+from llava.constants import (
     IGNORE_INDEX,
     IMAGE_TOKEN_INDEX,
     DEFAULT_IMAGE_PATCH_TOKEN,
@@ -29,7 +29,7 @@ from llava_mod.constants import (
     DEFAULT_IM_END_TOKEN,
 )
 
-from llava_mod.mm_utils import get_anyres_image_grid_shape
+from llava.mm_utils import get_anyres_image_grid_shape
 
 
 class LlavaMetaModel:

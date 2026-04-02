@@ -24,7 +24,7 @@ from transformers import (
     MptForCausalLM,
     MptModel,
 )
-from llava_mod.model.llava_arch import LlavaMetaModel, LlavaMetaForCausalLM
+from llava.model.llava_arch import LlavaMetaModel, LlavaMetaForCausalLM
 
 
 class LlavaMptConfig(MptConfig):
