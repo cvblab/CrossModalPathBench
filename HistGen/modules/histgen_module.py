@@ -659,7 +659,6 @@ class BaseHistGen(AttModel):
             "0": {"region_encoder": True, "WSI_encoder": True, "first_layer": True},
             "1": {"region_encoder": True, "WSI_encoder": False, "first_layer": False},
         }
-        print(tgt_vocab)
         self.model = self.make_model(tgt_vocab, self.cmn, self.encoder_layout)
         self.logit = nn.Linear(512, tgt_vocab)
 

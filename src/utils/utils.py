@@ -1,11 +1,15 @@
 import os
 import hashlib
-
+import json
 from typing import Iterable, Tuple
+
+from config.config import MODEL_DICT, HASH_DICT
 
 import numpy as np
 import cv2
 import pyvips
+
+from huggingface_hub import hf_hub_download, snapshot_download
 
 
 def check_md5(path: str, target_md5: str) -> bool:
@@ -168,7 +172,7 @@ def get_model_weight_memory(model) -> float:
     )
 
 
-def fix_state_dict(state_dict):
+def fix_state_dict(state_dict) -> dict:
     """
     Ok so, different versions of the timm (PyTorch Image Models) library name certain parameters.
     LayerScale parameter by KEEP is called weight and the ones is Virchow are called gamma, So I have to
@@ -185,7 +189,7 @@ def fix_state_dict(state_dict):
     return new_state_dict
 
 
-def fix_dino_state_dict(state_dict):
+def fix_dino_state_dict(state_dict) -> dict:
     """
     Changes the keys of the modified DINOv2 checkpoint, taken from HistGen official repo.
     """
@@ -196,6 +200,96 @@ def fix_dino_state_dict(state_dict):
             new_state_dict[k] = v
 
     return new_state_dict
+
+
+def get_histgen_annotation() -> str:
+    """
+    Downloads HistGen annotation and returns path where it is stored.
+    Requires previous login to huggingface.
+
+    :returns: Path to annotation
+    :rtype: str
+    """
+    file_path = hf_hub_download(
+        repo_id=MODEL_DICT["histgen"],
+        filename="annotation712_update.json",
+        repo_type="dataset",
+        revision=HASH_DICT["histgen_dino"],
+    )
+
+    return file_path
+
+
+def get_histgen_dino_weights() -> str:
+    """
+    Downloads HistGen DINOv2 weights and returns path where it is stored.
+    Requires previous login to huggingface.
+
+    :returns: Path to weights
+    :rtype: str
+    """
+    file_path = hf_hub_download(
+        repo_id=MODEL_DICT["histgen_dino"],
+        filename="dinov2_cpath_v1.pth",
+        repo_type="dataset",
+        revision=HASH_DICT["histgen_dino"],
+    )
+
+    return file_path
+
+
+def get_musk_tokenizer() -> str:
+    """
+    Downloads xiangjx/musk tokenizer, and returns path where it is stored.
+    Requires previous login to huggingface
+    :returns: Path to weights
+    :rtype: str
+    """
+
+    file_path = hf_hub_download(
+        repo_id="xiangjx/musk",
+        filename="tokenizer.spm",
+        repo_type="model",
+        revision=HASH_DICT["musk"],
+    )
+
+    return file_path
+
+
+def get_wsi_llava_weights():
+    """
+    Downloads Lucas-yuc/wsi-llava-v1.5-7b-14 weights, and returns path where it is stored.
+    Requires previous login to huggingface
+    :returns: Path to weights
+    :rtype: str
+    """
+
+    file_path = snapshot_download(
+        repo_id=MODEL_DICT["wsi_llava"], revision=HASH_DICT["wsi_llava"]
+    )
+
+    # If you download WSI_LLaVa weights, inside the file config.json, the field "mm_vision_tower" is set to /home/liangyuci/LLaVA-main/clip-vit-large-patch14-336"
+    # which is unrecognized by transformers, we monkey patch that to redirect to openai/clip-vit-large-patch14-336 to avoid ValueError
+    with open(
+        "/root/.cache/huggingface/hub/models--Lucas-yuc--wsi-llava-v1.5-7b-14/snapshots/"
+        + HASH_DICT["wsi_llava"]
+        + "/config.json",
+        "r",
+    ) as f:
+        data = json.load(f)
+
+    data["mm_vision_tower"] = "openai/clip-vit-large-patch14-336"
+
+    with open(
+        "/root/.cache/huggingface/hub/models--Lucas-yuc--wsi-llava-v1.5-7b-14/snapshots/"
+        + HASH_DICT["wsi_llava"]
+        + "/config.json",
+        "w",
+        encoding="utf-8",
+    ) as f:
+        json.dump(data, f, indent=4)
+
+    return file_path
 
 
 def get_slide_grids(coords: np.ndarray, patch_stride: int) -> int:
@@ -212,4 +306,4 @@ def get_slide_grids(coords: np.ndarray, patch_stride: int) -> int:
     grid_coords = np.floor(normalized_coords / patch_stride)
 
     # 224 if max index is smaller than 224 to stay consistent with pre-training. (CenterCrop(224))
-    return max(224, grid_coords.max().item() + 1)
+    return int(max(224, grid_coords.max().item() + 1))

@@ -1,6 +1,5 @@
 from typing import Tuple, Any
 import logging
-import numpy as np
 
 from config.config import (
     MODEL_DICT,
@@ -17,12 +16,15 @@ from config.config import (
     CONCH_TRANSFORMS,
     GIGAPATH_TRANSFORMS,
     MUSK_TRANSFORMS,
-    MUSK_TOKENIZER_PATH,
+    HISTGEN_PATH,
 )
-from src.utils.utils import fix_state_dict, get_slide_grids, fix_dino_state_dict
+import src.utils.utils as utils
 from llava.model.builder import load_pretrained_model
 from HistGen.dinov2.vision_transformer import DinoVisionTransformer
 from HistGen.dinov2.layers import MemEffAttention, NestedTensorBlock as Block
+from HistGen.models.histgen_model import HistGenModel
+from HistGen.modules.tokenizers import MedicalReportTokenizer
+
 from functools import partial
 
 import torch
@@ -42,6 +44,7 @@ from transformers import XLMRobertaTokenizer
 from gigapath import slide_encoder as gigapath_slide_encoder
 
 from musk import utils as musk_utils
+from musk import modeling  # noqa
 
 
 def load_wsi_llava(device: str) -> Tuple[Any, Any, Any, Any]:
@@ -51,8 +54,8 @@ def load_wsi_llava(device: str) -> Tuple[Any, Any, Any, Any]:
     :return: Returns the vision_encoder, image transforms, text_encoder and tokenizer, respectively
     :rtype: Tuple[Any, Any, Any]
     """
-    wsi_llava_tokenizer, wsi_llava, _, _ = load_pretrained_model(
-        model_path=MODEL_DICT["wsi_llava"],
+    wsi_llava_tokenizer, wsi_llava, _, context_length = load_pretrained_model(
+        model_path=utils.get_wsi_llava_weights(),
         model_base=None,
         load_4bit=False,
         model_name="wsi-llava-v1.5-7b-14",
@@ -68,15 +71,13 @@ def load_wsi_llava(device: str) -> Tuple[Any, Any, Any, Any]:
     return wsi_llava_tokenizer, wsi_llava
 
 
-def load_gigapath_slide(coords: np.ndarray, patch_stride: int, device: str) -> Any:
+def load_gigapath_slide(patch_stride: int, device: str) -> Any:
     """
     Loads gigapath slide encoder model
 
-    :param coords: Coordinates of the patches (shape [N, 2])
     :param patch_stride: Stride at which the patches have been extracted
     :param device: Device
 
-    :type coords: np.ndarray
     :type patch_stride: int
     :type device: str
 
@@ -84,17 +85,17 @@ def load_gigapath_slide(coords: np.ndarray, patch_stride: int, device: str) -> A
     :rtype: Any
     """
 
-    # TODO: Monkey patch CWE 494?
     vision_encoder = (
         gigapath_slide_encoder.create_model(
             GIGAPATH_REFERENCE,
             "gigapath_slide_enc12l768d",
             1536,
-            slide_ngrids=get_slide_grids(coords, patch_stride),
+            slide_ngrids=256,
             tile_size=patch_stride,
             global_pool=True,
+            revision=HASH_DICT["gigapath_slide"],
         )
-        .half()
+        .to(torch.float16)
         .to(device)
     )
 
@@ -104,7 +105,7 @@ def load_gigapath_slide(coords: np.ndarray, patch_stride: int, device: str) -> A
 
 def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]:
     """
-    Loads a model depending on its name
+    Loads a model depending on its name, puts it into the specified device and sets to eval mode
 
     :param model_name: The model to load
     :param device: Device to map the model into
@@ -180,7 +181,9 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
             state_dict = timm.models.load_state_dict_from_hf(
                 f"paige-ai/Virchow2@{VIRCHOW_HASH}"
             )
-            vision_encoder.load_state_dict(fix_state_dict(state_dict), strict=True)
+            vision_encoder.load_state_dict(
+                utils.fix_state_dict(state_dict), strict=True
+            )
 
         img_transforms = VIRCHOW_TRANSFORMS
 
@@ -196,7 +199,9 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
         )
 
         try:
-            vision_encoder.load_state_dict(fix_state_dict(state_dict), strict=True)
+            vision_encoder.load_state_dict(
+                utils.fix_state_dict(state_dict), strict=True
+            )
         except Exception:
             vision_encoder.load_state_dict(state_dict, strict=True)
 
@@ -221,24 +226,42 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
         )
 
         # Get weights and fix the keys
-        state_dict = torch.load(MODEL_DICT[model_name], map_location="cpu")["teacher"]  # nosec
-        state_dict = fix_dino_state_dict(state_dict)
+        state_dict = torch.load(utils.get_histgen_dino_weights(), weights_only=True)[
+            "teacher"
+        ]
+        state_dict = utils.fix_dino_state_dict(state_dict)
 
         vision_encoder.load_state_dict(state_dict, strict=True)
 
         img_transforms = HISTGEN_DINO_TRANSFORMS
         text_encoder, tokenizer = None, None
 
-    # TODO: musk_utils cannot handle a revision hash, monkey patch that?
+    elif model_name == "histgen":
+        vision_encoder, img_transforms = None, None
+
+        tokenizer = MedicalReportTokenizer(
+            ann_path=utils.get_histgen_annotation(),
+            threshold=10,
+            dataset_name="wsi_report",
+        )
+        text_encoder = HistGenModel(tokenizer=tokenizer)
+
+        # Load the Weights
+        # TODO: Change to hf_download -> unzip and delete one of the checkpoint
+        checkpoint = torch.load(HISTGEN_PATH, map_location="cpu", weights_only=True)[
+            "state_dict"
+        ]
+        text_encoder.load_state_dict(checkpoint, strict=True)
+
     elif model_name == "musk":
         vision_encoder = timm.create_model("musk_large_patch16_384")
         musk_utils.load_model_and_may_interpolate(
-            MODEL_DICT[model_name], vision_encoder, "model|module", ""
+            vision_encoder, "model|module", "", revision=HASH_DICT[model_name]
         )
         img_transforms = MUSK_TRANSFORMS
 
         # Text part
-        tokenizer = XLMRobertaTokenizer(MUSK_TOKENIZER_PATH)
+        tokenizer = XLMRobertaTokenizer(utils.get_musk_tokenizer())
 
         # MUSK's forward() is used for both text and images, so we just copy the reference to the model
         text_encoder = vision_encoder
@@ -283,8 +306,7 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
 
     # WSI LLaVa is loaded differently
     elif model_name == "wsi_llava":
-        tokenizer, wsi_llava = load_wsi_llava(device)
-        text_encoder = wsi_llava.model
+        tokenizer, text_encoder = load_wsi_llava(device)
 
         vision_encoder = None
         img_transforms = WSI_LLAVA_TRANSFORMS

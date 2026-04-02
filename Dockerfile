@@ -35,8 +35,10 @@ RUN sed -i 's/include-system-site-packages = false/include-system-site-packages 
 # Copy code
 COPY . .
 
-# Monkey patch gigapath
+# Monkey patch gigapath and musk
 RUN cp ./monkey_patch/slide_encoder.py .venv/lib/python3.12/site-packages/gigapath/slide_encoder.py
+RUN cp ./monkey_patch/LongNet.py .venv/lib/python3.12/site-packages/gigapath/torchscale/model/LongNet.py
+RUN cp ./monkey_patch/utils.py .venv/lib/python3.12/site-packages/musk/utils.py
 
 # Finally test the imports
 RUN ["/pipeline/.venv/bin/python", "-m", "pytest", "tests/test_imports.py", "-v", "-s"]

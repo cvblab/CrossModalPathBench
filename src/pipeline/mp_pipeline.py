@@ -266,8 +266,8 @@ class MultiProcessPipeline:
                 "conch",
                 "keep",
                 "musk",
-                "histgen_dino",
                 "gigapath_patch",
+                "histgen_dino",
             ]:
                 os.makedirs(
                     os.path.join(self.store_path, "patch_embeddings", model, patch_str),
@@ -303,8 +303,14 @@ class MultiProcessPipeline:
                 exist_ok=True,
             )
 
-        # Report (text) embeddings
-        for model in ["titan", "prism", "keep", "musk", "wsi_llava"]:
+            # Special case: We test if different patch size affect Prism's text report
+            os.makedirs(
+                os.path.join(self.store_path, "report_embeddings", "prism", patch_str),
+                exist_ok=True,
+            )
+
+        # Report (text) embeddings, PRISM is a special case handled before
+        for model in ["titan", "keep", "musk"]:
             os.makedirs(
                 os.path.join(self.store_path, "report_embeddings", model),
                 exist_ok=True,
@@ -400,10 +406,6 @@ class MultiProcessPipeline:
             tokenizing_function = self.dummy_return_none
             report_embedding_function = self.dummy_return_none
 
-        elif model_name == "wsi_llava":
-            img_embedding_function = self.dummy_return_none
-            tokenizing_function = model_forwards.wsi_llava_tokenize
-            report_embedding_function = model_forwards.get_wsi_llava_text_embeddings
         else:
             raise NotImplementedError(
                 f"Patch, tokenizing and report embedding functions for {model_name} not yet implemented, available are {list(MODEL_DICT.keys())}"
@@ -666,10 +668,9 @@ class MultiProcessPipeline:
                     coords, patch_size = batch
                     patch_embedding_list = np.concatenate(patch_embedding_list, axis=0)
 
-                    if gigapath_slide is None:
-                        gigapath_slide = model_utils.load_gigapath_slide(
-                            coords, patch_size, device
-                        )
+                    gigapath_slide = model_utils.load_gigapath_slide(
+                        patch_stride=patch_size, device=device
+                    )
 
                     # Compute embedding and save
                     slide_embedding = model_forwards.get_gigapath_slide_embedding(
@@ -798,39 +799,6 @@ class MultiProcessPipeline:
                     vision_encoder, batch, device
                 )
                 patch_embedding_list.append(patch_embeddings)
-
-        return
-
-    @staticmethod
-    def process_wsi_llava(
-        device: str, receiver_queue: torch_mp.Queue, sender_queue: torch_mp.Queue
-    ):
-
-        # Load model
-        _, _, wsi_llava, wsi_llava_tokenizer = model_utils.load_model(
-            "wsi_llava", device
-        )
-
-        with torch.no_grad():
-            while True:
-                # Get report
-                report = receiver_queue.get(block=True)
-
-                if report is None:
-                    return
-
-                # Tokenize
-                tokenized_text = model_forwards.wsi_llava_tokenize(
-                    report, wsi_llava_tokenizer, device
-                )
-
-                # Get text report
-                report_embedding = model_forwards.get_wsi_llava_text_embeddings(
-                    wsi_llava,
-                    **tokenized_text,  # Unpack kwargs
-                )
-
-                sender_queue.put(report_embedding, block=True)
 
         return
 
@@ -1040,6 +1008,7 @@ class MultiProcessPipeline:
                                 self.store_path,
                                 "report_embeddings",
                                 "prism",
+                                patch_str,
                                 slide_id,
                             ),
                             arr=report_embedding,
@@ -1404,8 +1373,6 @@ class MultiProcessPipeline:
                         sender_queue.put((None, report, None), block=True)
                     elif key == "musk":
                         sender_queue.put((report,), block=True)
-                    elif key == "wsi_llava":
-                        sender_queue.put((report,), block=True)
 
                 # Now we receive the embeddings, and save them, depending on what each model outputs
                 for key, receive_queue in self.receive_queues_dict.items():
@@ -1449,20 +1416,6 @@ class MultiProcessPipeline:
                             arr=report_embedding,
                         )
 
-                    elif key == "wsi_llava":
-                        report_embedding = receive_queue.get(block=True)
-
-                        # Save report
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "report_embeddings",
-                                "wsi_llava",
-                                report_id,
-                            ),
-                            arr=report_embedding,
-                        )
-
                     logging.info(f"Report processed: Index: {report_idx + 1}")
 
                 # If we enabled observability, export 1 more report processed
@@ -1489,21 +1442,16 @@ class MultiProcessPipeline:
 
         # Create separate queues
         self.receive_queues_dict = {
-            model: torch_mp.Queue(maxsize=10)
-            for model in self.models_to_use
-            if model != "wsi_llava"
+            model: torch_mp.Queue(maxsize=10) for model in self.models_to_use
         }
         self.sender_queues_dict = {
-            model: torch_mp.Queue(maxsize=10)
-            for model in self.models_to_use
-            if model != "wsi_llava"
+            model: torch_mp.Queue(maxsize=10) for model in self.models_to_use
         }
 
         processes = []
         for i in range(len(self.models_to_use)):
             model = self.models_to_use[i]
 
-            # Since we only use WSI_LLaVa in the report part, we don't start it here, to avoid making a process sit idle for too long
             if model == "keep":
                 p = torch_mp.Process(
                     target=self.process_keep,
@@ -1578,20 +1526,6 @@ class MultiProcessPipeline:
                 self.status.set(2)
 
             self._process_wsi_directory()
-
-        if "wsi_llava" in self.models_to_use:
-            self.receive_queues_dict["wsi_llava"] = torch_mp.Queue(maxsize=10)
-            self.sender_queues_dict["wsi_llava"] = torch_mp.Queue(maxsize=10)
-            p = torch_mp.Process(
-                target=self.process_wsi_llava,
-                args=(
-                    self.devices[self.models_to_use.index("wsi_llava")],
-                    self.sender_queues_dict["wsi_llava"],
-                    self.receive_queues_dict["wsi_llava"],
-                ),
-            )
-            p.start()
-            processes.append(p)
 
         # TODO: Join processes that do not have a text encoder to avoid having them sitting idly
         # before processing report dataframe

@@ -17,10 +17,10 @@ repos:
     hooks:
       - id: ruff-check
         types_or: [ python, pyi ]
-        exclude: llava/.*, "HistGen/.*"
+        exclude: llava/.*, "HistGen/.*, monkey_patch/.*"
         args: [ --fix ]
       - id: ruff-format
-        exclude: llava/.*, "HistGen/.*"
+        exclude: llava/.*, "HistGen/.*, monkey_patch/.*"
         types_or: [ python, pyi ]
 -   repo: https://github.com/PyCQA/bandit
     rev: 1.9.4

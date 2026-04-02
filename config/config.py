@@ -14,11 +14,6 @@ from pydantic import Field, field_validator, ValidationInfo
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from huggingface_hub import login as hf_login
 
-# Env variable parsing
-TRUTHY_VALUES = ("true", "1", "t", "yes", "y")  # Add more entries if you want
-FALSY_VALUES = ("false", "0", "f", "n", "no")  # Add more entries if you want
-VALID_VALUES = TRUTHY_VALUES + FALSY_VALUES
-
 # Add Root Dir for correct relative imports
 ROOT_DIR = Path(__file__).parent.parent
 DATA_PATH = Path(__file__).parent.parent.parent
@@ -34,20 +29,24 @@ KEEP_HASH = "28a25d95cc6ba27a7e6fab3f144e13dbafd8b21e"
 VIRCHOW_HASH = "3158645804b69e3f3bc4439d4116edddf0840a72"
 TITAN_CONCH_HASH = "dac6773d9961cfc75503440676ff157a2c6e8d2e"
 GIGAPATH_HASH = "eba85dd46097c3eedfcc2a3a9a930baecb6bcc19"
+HISTGEN_HASH = "2553e001996b79160cda8bb93d245d63c842f9e8"
 MUSK_HASH = "de1ffed28608c197d2903f6fa42b491a3fbf0fb8"
 PRISM_HASH = "b5ef311e78a0811c71ecf618f6f7140e9ebb5fc6"
-MEDGEMMA_HASH = "e9792da5fb8ee651083d345ec4bce07c3c9f1641"
-
+WSI_LLAVA_HASH = "32b3c4cfe6cb98e95207314dfb658b769aa9462e"
 
 # Model dictionary
 HASH_DICT = {
     "keep": KEEP_HASH,
     "conch": TITAN_CONCH_HASH,
     "virchow": VIRCHOW_HASH,
+    "gigapath_patch": GIGAPATH_HASH,
+    "histgen_dino": HISTGEN_HASH,
     "musk": MUSK_HASH,
     "titan": TITAN_CONCH_HASH,
     "prism": PRISM_HASH,
-    "medgemma": MEDGEMMA_HASH,
+    "gigapath_slide": GIGAPATH_HASH,
+    "histgen": HISTGEN_HASH,
+    "wsi_llava": WSI_LLAVA_HASH,
 }
 
 
@@ -58,21 +57,14 @@ VIRCHOW_REFERENCE = f"hf_hub:paige-ai/Virchow2@{VIRCHOW_HASH}"
 GIGAPATH_REFERENCE = "hf_hub:prov-gigapath/prov-gigapath"
 MUSK_REFERENCE = "hf_hub:xiangjx/musk"  # f"hf_hub:xiangjx/musk@{MUSK_HASH}"
 PRISM_REFERENCE = "paige-ai/Prism"
-MEDGEMMA_REFERENCE = "google/medgemma-1.5-4b-it"
+HISTGEN_REFERENCE = "david4real/HistGen"
+WSI_LLAVA_REFERENCE = "Lucas-yuc/wsi-llava-v1.5-7b-14"
 
-# WSI_LLAVA_WEIGHTS path
-WSI_LLAVA_WEIGHTS = os.environ.get("WSI_LLAVA_WEIGHTS_PATH")
-if WSI_LLAVA_WEIGHTS is None:
-    raise ValueError("WSI_LLAVA_WEIGHTS_PATH environment variable is not set!")
-if not os.path.isdir(WSI_LLAVA_WEIGHTS):
-    raise ValueError("WSI_LLAVA_WEIGHTS_PATH is not a directory!")
-
-# Path to musk tokenizer .spm
-MUSK_TOKENIZER_PATH = os.environ.get("MUSK_TOKENIZER_PATH")
-if MUSK_TOKENIZER_PATH is None:
-    raise ValueError("MUSK_TOKENIZER_PATH environment variable is not set!")
-if not os.path.exists(MUSK_TOKENIZER_PATH):
-    raise ValueError("MUSK_TOKENIZER_PATH not found!")
+HISTGEN_PATH = os.environ.get("HISTGEN_PATH")
+if HISTGEN_PATH is None:
+    raise ValueError("HISTGEN_PATH environment variable is not set!")
+if not os.path.exists(HISTGEN_PATH):
+    raise ValueError("HISTGEN_PATH not found!")
 
 # Model dictionary
 MODEL_DICT = {
@@ -81,22 +73,32 @@ MODEL_DICT = {
     "virchow": VIRCHOW_REFERENCE,
     "gigapath_patch": GIGAPATH_REFERENCE,
     "gigapath_slide": GIGAPATH_REFERENCE,
+    "histgen_dino": HISTGEN_REFERENCE,
     "musk": MUSK_REFERENCE,
     "titan": TITAN_CONCH_REFERENCE,
     "prism": PRISM_REFERENCE,
-    "wsi_llava": WSI_LLAVA_WEIGHTS,
-    "medgemma": MEDGEMMA_REFERENCE,
+    "histgen": HISTGEN_REFERENCE,
+    "wsi_llava": WSI_LLAVA_REFERENCE,
 }
 
-MP_MODELS = ["keep", "conch_titan", "virchow_prism", "gigapath", "musk", "wsi_llava"]
+MP_MODELS = [
+    "keep",
+    "conch_titan",
+    "virchow_prism",
+    "gigapath",
+    "musk",
+    "histgen_dino",
+    "wsi_llava",
+]
+GEN_MODELS = ["histgen", "wsi_llava"]
+
+NO_IMAGE_EMBEDDING = ["histgen", "wsi_llava"]
 NO_TEXT_EMBEDDING = [
     "virchow",
     "conch",
-    "prism",
     "gigapath_patch",
     "gigapath_slide",
-    "wsi_llava",
-    "medgemma",
+    "histgen_dino",
 ]
 NO_METADATA = ["wsi_llava"]
 MISSING_REPORT_VALUE = "unknown"
@@ -104,6 +106,9 @@ MISSING_REPORT_VALUE = "unknown"
 # Tokenizers Max Length
 MUSK_TOKENIZER_MAX_LENGTH = 512  # DO NOT change this, if this is set to, for example, 1024, you will get a CUDA kernel error.
 TOKENIZER_MAX_LENGTH = 1024
+
+# Default WSI_LLaVa prompt
+WSI_LLAVA_PROMPT = "Generate a comprehensive pathology report for this slide."
 
 
 # https://github.com/facebookresearch/dinov2/blob/main/dinov2/data/transforms.py
@@ -174,6 +179,15 @@ GIGAPATH_TRANSFORMS = transforms.Compose(
     ]
 )
 
+# Taken from HistGen repo
+HISTGEN_DINO_TRANSFORMS = transforms.Compose(
+    [
+        transforms.Resize((224, 224), interpolation=3),
+        MaybeToTensor(),
+        # transforms.Normalize(mean = (0.485, 0.456, 0.406), std = (0.229, 0.224, 0.225))
+    ]
+)
+
 # Taken from official MUSK repo
 MUSK_TRANSFORMS = transforms.Compose(
     [
@@ -216,6 +230,7 @@ MODEL_PRIORITY = {
     "gigapath_patch": 0,
     "gigapath_slide": 1,
     "musk": 0,
+    "histgen_dino": 0,
     "titan": 1,
     "prism": 1,
     "wsi_llava": 1,
@@ -287,6 +302,11 @@ class PipelineSettings(BaseSettings):
                     f"model '{model}' is not implemented, available models are: {list(MODEL_DICT.keys())}"
                 )
 
+        # Remove models that are not implemented to extract embeddings
+        models_to_use = [
+            model for model in models_to_use if model not in NO_IMAGE_EMBEDDING
+        ]
+
         # If we load TITAN or PRISM or Gigapath_slide, they need also their patch encoders (conch and virchow2), in case we forgot
         # to put them in the list we add them
         if "titan" in models_to_use and "conch" not in models_to_use:
@@ -335,7 +355,7 @@ class PipelineSettings(BaseSettings):
     def ensure_directory_exists(cls, dir: Path) -> Path:
         # If the path is relative in .env, make it relative to project root
         if not dir.is_absolute():
-            dir = ROOT_DIR / dir
+            raise ValueError(f"Error, {dir} must be an absolute path")
 
         # Create pipeline_store_path
         dir.mkdir(parents=True, exist_ok=True)
@@ -372,6 +392,12 @@ class MultiProcPipelineSettings(PipelineSettings):
                     f"model '{model}' is not implemented, available models are: {MP_MODELS}"
                 )
 
+        # Remove models that are not implemented to extract embeddings
+        models_to_use = [
+            model for model in models_to_use if model not in NO_IMAGE_EMBEDDING
+        ]
+        logging.info(f"Parsed models: {models_to_use}")
+
         return models_to_use
 
     @field_validator("devices")
@@ -395,3 +421,95 @@ class MultiProcPipelineSettings(PipelineSettings):
             idx += 1
 
         return devices
+
+
+class GenPipelineSettings(BaseSettings):
+    token: str = Field(alias="HUGGINGFACE_TOKEN")
+    models_to_use: List[str] = Field(alias="MODELS_TO_USE")
+    devices: List[str] = Field(alias="DEVICES")
+    pipeline_store_path: Path = Field(alias="PIPELINE_STORE_PATH")
+    embeddings_folder: Path = Field(alias="EMBEDDINGS_FOLDER")
+    wsi_llava_prompt: str | None = Field(
+        default=WSI_LLAVA_PROMPT, alias="WSI_LLAVA_PROMPT"
+    )
+    wsi_llava_max_new_tokens: int | None = Field(
+        default=512, alias="WSI_LLAVA_MAX_NEW_TOKENS"
+    )
+    wsi_llava_temperature: float | None = Field(
+        default=0.1, alias="WSI_LLAVA_TEMPERATURE"
+    )
+
+    @field_validator("token")
+    @classmethod
+    # Login with the provided token
+    def login_with_token(cls, token: str) -> None:
+        hf_login(token)
+        return
+
+    @field_validator("models_to_use")
+    @classmethod
+    def parse_models(cls, models_to_use: List[str]) -> List[str]:
+        # histgen, wsi_llava
+        # Remove whitespace and lowercase, to avoid case sensitive errors
+        models_to_use = [model.strip().lower() for model in models_to_use]
+
+        # Check if models are implemented, hashing in dictionary is faster than linear checking the keys
+        for model in models_to_use:
+            if model not in GEN_MODELS:
+                logging.exception(
+                    f"model '{model}' is not implemented, available models are: {GEN_MODELS}"
+                )
+                raise ValueError(
+                    f"model '{model}' is not implemented, available models are: {GEN_MODELS}"
+                )
+
+        # Remove models that are not implemented to generate reports
+        models_to_use = [model for model in models_to_use if model in GEN_MODELS]
+        logging.info(f"Parsed models: {models_to_use}")
+
+        return models_to_use
+
+    @field_validator("devices")
+    @classmethod
+    def check_devices(cls, devices: List[str]) -> List[str]:
+        pattern = re.compile(r"^cuda:\d+$")
+        for device in devices:
+            if not pattern.match(device):
+                raise ValueError(
+                    f"Invalid device format: '{device}'. "
+                    f"The format must match the pattern 'cuda:N' (e.g., cuda:0, cuda:1)."
+                )
+
+        # Ensure no duplicates (e.g., ["cuda:0", "cuda:0"])
+        if len(devices) != len(set(devices)):
+            raise ValueError("Duplicate devices found in the list.")
+
+        return devices
+
+    @field_validator("pipeline_store_path")
+    @classmethod
+    def ensure_directory_exists(cls, dir: Path) -> Path:
+        # Path must be absolute
+        if not dir.is_absolute():
+            raise ValueError(f"Error, {dir} must be an absolute path")
+
+        # Create pipeline_store_path
+        dir.mkdir(parents=True, exist_ok=True)
+        return dir
+
+    @field_validator("embeddings_folder")
+    @classmethod
+    def ensure_embeddings_match(cls, embeddings_folder: Path) -> Path:
+
+        # Path must be absolute
+        if not embeddings_folder.is_absolute():
+            raise ValueError(f"Error, {embeddings_folder} must be an absolute path")
+
+        for folder in os.listdir(embeddings_folder):
+            # Folder should match the models
+            if folder not in GEN_MODELS:
+                raise ValueError(
+                    f"folder: '{os.path.join(embeddings_folder, folder)}' is not one of the implemented models: '{GEN_MODELS}', please check if the name matches the models"
+                )
+
+        return embeddings_folder

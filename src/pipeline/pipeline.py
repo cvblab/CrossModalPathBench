@@ -1,5 +1,6 @@
 import os
 from tqdm_loggable.auto import tqdm
+from typing import List
 
 from collections.abc import Iterable
 import shutil
@@ -307,8 +308,14 @@ class Pipeline:
                 exist_ok=True,
             )
 
-        # Report (text) embeddings
-        for model in ["titan", "prism", "keep", "musk", "wsi_llava"]:
+            # Special case: We test if different patch size affect Prism's text report
+            os.makedirs(
+                os.path.join(self.store_path, "report_embeddings", "prism", patch_str),
+                exist_ok=True,
+            )
+
+        # Report (text) embeddings, PRISM is a special case handled before
+        for model in ["titan", "keep", "musk"]:
             os.makedirs(
                 os.path.join(self.store_path, "report_embeddings", model),
                 exist_ok=True,
@@ -410,13 +417,6 @@ class Pipeline:
             self.img_embedding_function = model_forwards.get_gigapath_slide_embedding
             self.tokenizing_function = self.dummy_return_none
             self.report_embedding_function = self.dummy_return_none
-
-        elif model_name == "wsi_llava":
-            self.img_embedding_function = self.dummy_return_none
-            self.tokenizing_function = model_forwards.wsi_llava_tokenize
-            self.report_embedding_function = (
-                model_forwards.get_wsi_llava_text_embeddings
-            )
         else:
             raise NotImplementedError(
                 f"Patch, tokenizing and report embedding functions for {model_name} not yet implemented, available are {list(MODEL_DICT.keys())}"
@@ -430,7 +430,7 @@ class Pipeline:
         text_encoder,
         tokenizer,
         report: str,
-        patch_str: str,
+        patch_str: List[str],
         slide_id: str,
         device: str,
     ):
@@ -452,7 +452,7 @@ class Pipeline:
                         self.store_path,
                         "patch_embeddings",
                         "virchow",
-                        patch_str,
+                        patch_str[0],
                         slide_id + ".npy",
                     )
                 )
@@ -470,7 +470,7 @@ class Pipeline:
                     "slide_embeddings",
                     "prism",
                     "slide_embedding",
-                    patch_str,
+                    patch_str[0],
                     slide_id,
                 ),
                 arr=slide_embedding,
@@ -482,7 +482,7 @@ class Pipeline:
                     "slide_embeddings",
                     "prism",
                     "slide_latents",
-                    patch_str,
+                    patch_str[0],
                     slide_id,
                 ),
                 arr=slide_latents,
@@ -492,39 +492,42 @@ class Pipeline:
             self.metadata["prism"].append(slide_embedding.shape)
 
         if text_encoder is not None:
-            slide_latents = torch_from_numpy(
-                np.load(
-                    file=os.path.join(
-                        self.store_path,
-                        "slide_embeddings",
-                        "prism",
-                        "slide_latents",
-                        patch_str,
-                        slide_id + ".npy",
+            # Loop over the patch_str
+            for p_str in patch_str:
+                slide_latents = torch_from_numpy(
+                    np.load(
+                        file=os.path.join(
+                            self.store_path,
+                            "slide_embeddings",
+                            "prism",
+                            "slide_latents",
+                            p_str,
+                            slide_id + ".npy",
+                        )
                     )
                 )
-            )
 
-            # Tokenize
-            tokenized_text = self.tokenizing_function(report, tokenizer, device)
+                # Tokenize
+                tokenized_text = self.tokenizing_function(report, tokenizer, device)
 
-            # Get report embedding, it's kind of a special case from PRISM, where we manually set kwargs
-            report_embedding = self.report_embedding_function(
-                text_encoder,
-                input_ids=tokenized_text["input_ids"],
-                patch_latents=slide_latents.to(device),
-            )
+                # Get report embedding, it's kind of a special case from PRISM, where we manually set kwargs
+                report_embedding = self.report_embedding_function(
+                    text_encoder,
+                    input_ids=tokenized_text["input_ids"],
+                    patch_latents=slide_latents.to(device),
+                )
 
-            # Save report
-            np.save(
-                file=os.path.join(
-                    self.store_path,
-                    "report_embeddings",
-                    "prism",
-                    slide_id,
-                ),
-                arr=report_embedding,
-            )
+                # Save report
+                np.save(
+                    file=os.path.join(
+                        self.store_path,
+                        "report_embeddings",
+                        "prism",
+                        p_str,
+                        slide_id,
+                    ),
+                    arr=report_embedding,
+                )
 
         return
 
@@ -608,7 +611,7 @@ class Pipeline:
 
     def process_gigapath_slide(
         self,
-        patch_size: int,
+        patch_size,
         patch_str: str,
         slide_id: str,
         device: str,
@@ -632,7 +635,7 @@ class Pipeline:
             os.path.join(self.store_path, "coords", patch_str, slide_id + ".npy")
         )
 
-        vision_encoder = model_utils.load_gigapath_slide(coords, patch_size, device)
+        vision_encoder = model_utils.load_gigapath_slide(patch_size, device)
 
         # Compute embedding and save
         slide_embedding = model_forwards.get_gigapath_slide_embedding(
@@ -756,7 +759,7 @@ class Pipeline:
                                 text_encoder,
                                 tokenizer,
                                 report,
-                                patch_str,
+                                [patch_str],
                                 slide_id,
                                 self.device,
                             )
@@ -856,18 +859,11 @@ class Pipeline:
                     total=len(self.models_to_use),
                 )
             ):
-                # Special case: WSI LLaVa uses gigapath embeddings, we don't extract anything from this model here
-                if model_name == "wsi_llava":
-                    if self.model_wsi_counter is not None:
-                        self.model_wsi_counter.inc(1)
-                    continue
-
-                logging.info(f"Current model {model_name}")
-
                 # Load model
                 vision_encoder, img_transforms, _, _ = model_utils.load_model(
                     model_name, self.device
                 )
+                logging.info(f"Current model {model_name}")
 
                 # Set embedding function
                 self.set_function_references(model_name)
@@ -925,7 +921,7 @@ class Pipeline:
                                 None,
                                 None,
                                 None,
-                                patch_str,
+                                [patch_str],
                                 ".".join(wsi_path.split(".")[:-1]),
                                 self.device,
                             )
@@ -1051,7 +1047,10 @@ class Pipeline:
                             text_encoder,
                             tokenizer,
                             report,
-                            None,
+                            [
+                                f"{patch_size}x{patch_size}"
+                                for patch_size in self.patch_sizes
+                            ],
                             report_id,
                             self.device,
                         )

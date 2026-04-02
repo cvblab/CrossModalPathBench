@@ -83,7 +83,7 @@ class LongNetViT(nn.Module):
         in_chans=1536,
         embed_dim=256,
         depth=12,
-        slide_ngrids=1,  # Default is set to 1000 (https://github.com/prov-gigapath/prov-gigapath/blob/main/gigapath/slide_encoder.py), which makes RAM memory go boom boom,
+        slide_ngrids=256,  # Default is set to 1000 (https://github.com/prov-gigapath/prov-gigapath/blob/main/gigapath/slide_encoder.py)
         tile_size=256,
         max_wsi_size=262144,
         norm_layer=nn.LayerNorm,
@@ -122,8 +122,6 @@ class LongNetViT(nn.Module):
         # --------------------------------------------------------------------------
 
         self.global_pool = global_pool
-        print("Global Pooling:", self.global_pool)
-
         self.initialize_vit_weights()
 
     def initialize_vit_weights(self):
@@ -164,7 +162,7 @@ class LongNetViT(nn.Module):
         # convert to str format
         segment_length = str(
             segment_length.tolist()
-        )  # https://github.com/prov-gigapath/prov-gigapath/issues/125 yeah this issue has been open for like a whole year and they didn't update ONE LINE of code ain't no way bro, i'm tired boss
+        )  # https://github.com/prov-gigapath/prov-gigapath/issues/125 yeah this issue has been open for like a whole year
         return segment_length
 
     def _init_weights(self, m):
@@ -247,6 +245,7 @@ def create_model(
     model_arch: str,
     in_chans: int,
     local_dir: str = os.path.join(os.path.expanduser("~"), ".cache/"),
+    revision = "eba85dd46097c3eedfcc2a3a9a930baecb6bcc19",
     **kwargs,
 ):
     model = timm.create_model(model_arch, pretrained=False, in_chans=in_chans, **kwargs)
@@ -254,20 +253,18 @@ def create_model(
     if pretrained.startswith("hf_hub:"):
         hub_name = pretrained.split(":")[1]
 
-        # Add revision (CWE-494)
-        huggingface_hub.hf_hub_download(
+        # Add revision (CWE-494) and don't force download...
+        local_path = huggingface_hub.hf_hub_download(
             hub_name,
             filename="slide_encoder.pth",
-            local_dir=local_dir,
-            force_download=True,
-            revision="eba85dd46097c3eedfcc2a3a9a930baecb6bcc19",
+            revision = revision,
         )
-        local_path = os.path.join(local_dir, "slide_encoder.pth")
+        # local_path = os.path.join(local_dir, "slide_encoder.pth")
     else:
         local_path = pretrained
 
     if os.path.exists(local_path):
-        state_dict = torch.load(local_path, map_location="cpu")["model"]  # nosec
+        state_dict = torch.load(local_path, map_location="cpu", weights_only = True)["model"] # nosec
 
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False)
         if len(missing_keys) > 0:
@@ -278,11 +275,11 @@ def create_model(
             for k in unexpected_keys:
                 print("Unexpected ", k)
 
-        print(
+        """print(
             "\033[92m Successfully Loaded Pretrained GigaPath model from {} \033[00m".format(
                 pretrained
             )
-        )
+        )"""
     else:
         print(
             "\033[93m Pretrained weights not found at {}. Randomly initialized the model! \033[00m".format(
@@ -315,7 +312,6 @@ def gigapath_slide_enc24l1024d(**kwargs):
         **kwargs,
     )
     return model
-
 
 @register_model
 def gigapath_slide_enc12l1536d(**kwargs):

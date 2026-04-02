@@ -1,8 +1,8 @@
 import numpy as np
 import torch
 import torch.nn as nn
-from modules.visual_extractor import VisualExtractor
-from modules.histgen_module import BaseHistGen
+from HistGen.modules.visual_extractor import VisualExtractor
+from HistGen.modules.histgen_module import BaseHistGen
 
 
 class HistGenModel(nn.Module):
