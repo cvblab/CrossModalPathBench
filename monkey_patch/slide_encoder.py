@@ -83,7 +83,7 @@ class LongNetViT(nn.Module):
         in_chans=1536,
         embed_dim=256,
         depth=12,
-        slide_ngrids=256,  # Default is set to 1000 (https://github.com/prov-gigapath/prov-gigapath/blob/main/gigapath/slide_encoder.py)
+        slide_ngrids = 1000,
         tile_size=256,
         max_wsi_size=262144,
         norm_layer=nn.LayerNorm,

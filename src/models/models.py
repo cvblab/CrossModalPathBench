@@ -90,7 +90,7 @@ def load_gigapath_slide(patch_stride: int, device: str) -> Any:
             GIGAPATH_REFERENCE,
             "gigapath_slide_enc12l768d",
             1536,
-            slide_ngrids=256,
+            slide_ngrids=1000,
             tile_size=patch_stride,
             global_pool=True,
             revision=HASH_DICT["gigapath_slide"],
