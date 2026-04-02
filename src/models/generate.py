@@ -1,7 +1,7 @@
 from config.config import WSI_LLAVA_PROMPT
-from llava.conversation import conv_templates
-from llava.mm_utils import tokenizer_image_token
-from llava.constants import IMAGE_TOKEN_INDEX
+from llava_mod.conversation import conv_templates
+from llava_mod.mm_utils import tokenizer_image_token
+from llava_mod.constants import IMAGE_TOKEN_INDEX
 
 import torch
 import torch.nn.functional as F

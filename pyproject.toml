@@ -59,6 +59,7 @@ gigapath = { git = "https://github.com/prov-gigapath/prov-gigapath/" }
 exclude = [
     "HistGen",
     "llava",
+    "llava_mod",
     "monkey_patch",
 ]
 
