@@ -43,6 +43,7 @@ The code can be built as a docker image and then ran, follow these steps
 git clone https://github.com/CVBLab/MMPathReview
 cd MMPathReview
 docker build -t <name>:<tag> .
+...
 ```
 
 ## How to implement your own models
