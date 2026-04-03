@@ -36,6 +36,10 @@ from prometheus_client import (
     Gauge,
 )
 
+# Clean memory
+import gc
+from torch.cuda import empty_cache as cuda_empty_cache
+
 
 class MultiProcessPipeline:
     def __init__(
@@ -827,6 +831,11 @@ class MultiProcessPipeline:
 
             if not continue_loop:
                 logging.error(f"Skipping WSI {slide_id}")
+
+                # If observability is on, increment error counter, also, don't count the same error twice, just on the first model
+                if self.error_counter is not None:
+                    self.error_counter.inc(1)
+
                 continue
 
             # Load WSI if everything went well, here there is not a try except, because we directly downloaded it and checked md5.
@@ -1095,6 +1104,11 @@ class MultiProcessPipeline:
             # Remove temporary WSI
             os.remove(path=os.path.join(self.store_path, "temp", slide_id + ".svs"))
 
+            # Clean memory
+            collection = gc.collect()
+            cuda_empty_cache()
+            logging.info(f"Collected items {collection}")
+
             # If we enabled observability, export 1 more WSI processed
             if self.tcga_counter is not None:
                 self.tcga_counter.inc(1)
@@ -1338,6 +1352,11 @@ class MultiProcessPipeline:
                     ),
                     arr=coords_list,
                 )
+
+            # Clean memory
+            collection = gc.collect()
+            cuda_empty_cache()
+            logging.info(f"Collected items {collection}")
 
             # If we enabled observability, export 1 more WSI processed
             if self.wsi_counter is not None:
