@@ -36,10 +36,6 @@ from prometheus_client import (
     Gauge,
 )
 
-# Clean memory
-import gc
-from torch.cuda import empty_cache as cuda_empty_cache
-
 
 class MultiProcessPipeline:
     def __init__(
@@ -499,6 +495,50 @@ class MultiProcessPipeline:
         return
 
     @staticmethod
+    def process_conch(
+        device: str, receiver_queue: torch_mp.Queue, sender_queue: torch_mp.Queue
+    ):
+
+        # Load conch
+        conch, conch_img_transforms, _, _ = model_utils.load_model("conch", device)
+        patch_embedding_list = []
+
+        with torch.no_grad():
+            while True:
+                # Get batch of patches
+                batch = receiver_queue.get(block=True)
+
+                # If we receive None, we stop
+                if batch is None:
+                    return
+
+                batch = batch[0]
+
+                # If we receive a string it means the main processes ran out of images, since we don't embed text with conch
+                # it is a signal to save the embeddings
+                if isinstance(batch, str):
+                    # Convert to numpy
+                    if len(patch_embedding_list) > 0:
+                        patch_embedding_list = np.concatenate(
+                            patch_embedding_list, axis=0
+                        )
+
+                    sender_queue.put(patch_embedding_list, block=True)
+                    patch_embedding_list = []
+                    
+                    continue
+
+                # Transform to tensor and forward
+                batch = conch_img_transforms(batch)
+                patch_embeddings = model_forwards.get_patch_embeddings(
+                    conch, batch, device
+                )
+                patch_embedding_list.append(patch_embeddings)
+
+        return
+
+
+    @staticmethod
     def process_conch_titan(
         device: str, receiver_queue: torch_mp.Queue, sender_queue: torch_mp.Queue
     ):
@@ -571,6 +611,50 @@ class MultiProcessPipeline:
                         conch, batch, device
                     )
                     patch_embedding_list.append(patch_embeddings)
+
+        return
+
+    @staticmethod
+    def process_virchow(
+        device: str, receiver_queue: torch_mp.Queue, sender_queue: torch_mp.Queue
+    ):
+
+        # Load virchow
+        virchow, virchow_img_transforms, _, _ = model_utils.load_model(
+            "virchow", device
+        )
+
+        patch_embedding_list = []
+        with torch.no_grad():
+            while True:
+                # Get batch of patches
+                batch = receiver_queue.get(block=True)
+
+                # If we receive None, we stop
+                if batch is None:
+                    return
+
+                batch = batch[0]
+                # If we receive a string it means the main processes ran out of images, since we don't embed text with conch
+                # it is a signal to save the embeddings
+                if isinstance(batch, str):
+                    # Convert to numpy
+                    if len(patch_embedding_list) > 0:
+                        patch_embedding_list = np.concatenate(
+                            patch_embedding_list, axis=0
+                        )
+
+                    sender_queue.put(patch_embedding_list, block=True)
+                    patch_embedding_list = []
+                    
+                    continue
+
+                # Transform to tensor and forward
+                batch = virchow_img_transforms(batch)
+                patch_embeddings = model_forwards.get_virchow_patch_embeddings(
+                    virchow, batch, device
+                )
+                patch_embedding_list.append(patch_embeddings)
 
         return
 
@@ -831,11 +915,6 @@ class MultiProcessPipeline:
 
             if not continue_loop:
                 logging.error(f"Skipping WSI {slide_id}")
-
-                # If observability is on, increment error counter, also, don't count the same error twice, just on the first model
-                if self.error_counter is not None:
-                    self.error_counter.inc(1)
-
                 continue
 
             # Load WSI if everything went well, here there is not a try except, because we directly downloaded it and checked md5.
@@ -888,17 +967,27 @@ class MultiProcessPipeline:
                 # There are no more patches left, send whatever each model needs
                 for key, sender_queue in self.sender_queues_dict.items():
                     if key == "keep":
-                        sender_queue.put((report,), block=True)
+                        sender_queue.put((report,), block = True)
+                    elif key == "conch":
+                        sender_queue.put(("save",), block = True)
                     elif key == "conch_titan":
-                        sender_queue.put((coords, report, patch_size), block=True)
+                        sender_queue.put((coords, report, patch_size), block = True)
+                    elif key == "virchow":
+                        sender_queue.put(("save",), block = True)
                     elif key == "virchow_prism":
-                        sender_queue.put((report,), block=True)
+                        sender_queue.put((report,), block = True)
                     elif key == "gigapath":
-                        sender_queue.put((coords_list, patch_size), block=True)
+                        sender_queue.put((coords_list, patch_size), block = True)
                     elif key == "musk":
-                        sender_queue.put((report,), block=True)
+                        sender_queue.put((report,), block = True)
                     elif key == "histgen_dino":
-                        sender_queue.put(("save"), block=True)
+                        sender_queue.put(("save"), block = True)
+
+                # Save the coords
+                np.save(
+                    file = os.path.join(self.store_path, "coords", patch_str, slide_id),
+                    arr = coords_list,
+                )
 
                 # Now we receive the embeddings, and save them, depending on what each model outputs
                 for key, receive_queue in self.receive_queues_dict.items():
@@ -927,6 +1016,21 @@ class MultiProcessPipeline:
                                 slide_id,
                             ),
                             arr=report_embedding,
+                        )
+
+                    elif key == "conch":
+                        patch_embeddings = receive_queue.get(block=True)
+
+                        # Save embeddings
+                        np.save(
+                            file=os.path.join(
+                                self.store_path,
+                                "patch_embeddings",
+                                "conch",
+                                patch_str,
+                                slide_id,
+                            ),
+                            arr=patch_embeddings,
                         )
 
                     elif key == "conch_titan":
@@ -965,6 +1069,21 @@ class MultiProcessPipeline:
                                 slide_id,
                             ),
                             arr=report_embedding,
+                        )
+
+                    elif key == "virchow":
+                        patch_embeddings = receive_queue.get(block=True)
+
+                        # Save embeddings
+                        np.save(
+                            file=os.path.join(
+                                self.store_path,
+                                "patch_embeddings",
+                                "virchow",
+                                patch_str,
+                                slide_id,
+                            ),
+                            arr=patch_embeddings,
                         )
 
                     elif key == "virchow_prism":
@@ -1095,19 +1214,8 @@ class MultiProcessPipeline:
                         f"DONE: Index: {idx + 1}, model {key}, patch_size {patch_str}"
                     )
 
-                # Finally save the coords
-                np.save(
-                    file=os.path.join(self.store_path, "coords", patch_str, slide_id),
-                    arr=coords_list,
-                )
-
             # Remove temporary WSI
             os.remove(path=os.path.join(self.store_path, "temp", slide_id + ".svs"))
-
-            # Clean memory
-            collection = gc.collect()
-            cuda_empty_cache()
-            logging.info(f"Collected items {collection}")
 
             # If we enabled observability, export 1 more WSI processed
             if self.tcga_counter is not None:
@@ -1186,8 +1294,12 @@ class MultiProcessPipeline:
                 for key, sender_queue in self.sender_queues_dict.items():
                     if key == "keep":
                         sender_queue.put(("save",), block=True)
+                    elif key == "conch":
+                        sender_queue.put(("save",), block=True)
                     elif key == "conch_titan":
                         sender_queue.put((coords, "save", patch_size), block=True)
+                    elif key == "virchow":
+                        sender_queue.put(("save",), block=True)
                     elif key == "virchow_prism":
                         sender_queue.put(("save",), block=True)
                     elif key == "gigapath":
@@ -1196,6 +1308,18 @@ class MultiProcessPipeline:
                         sender_queue.put(("save",), block=True)
                     elif key == "histgen_dino":
                         sender_queue.put(("save"), block=True)
+
+                # Store coordinates
+                coords_list = np.concatenate(coords_list, axis=0)
+                np.save(
+                    file=os.path.join(
+                        self.store_path,
+                        "coords",
+                        patch_str,
+                        ".".join(wsi_path.split(".")[:-1]),
+                    ),
+                    arr=coords_list,
+                )
 
                 # Now we receive the embeddings, and save them, depending on what each model outputs
                 for key, receive_queue in self.receive_queues_dict.items():
@@ -1208,6 +1332,19 @@ class MultiProcessPipeline:
                                 self.store_path,
                                 "patch_embeddings",
                                 "keep",
+                                patch_str,
+                                ".".join(wsi_path.split(".")[:-1]),
+                            ),
+                            arr=patch_embeddings,
+                        )
+
+                    elif key == "conch":
+                        # Save embeddings
+                        np.save(
+                            file=os.path.join(
+                                self.store_path,
+                                "patch_embeddings",
+                                "conch",
                                 patch_str,
                                 ".".join(wsi_path.split(".")[:-1]),
                             ),
@@ -1240,6 +1377,21 @@ class MultiProcessPipeline:
                                 ".".join(wsi_path.split(".")[:-1]),
                             ),
                             arr=slide_embedding,
+                        )
+
+                    elif key == "virchow":
+                        patch_embeddings = receive_queue.get(block=True)
+
+                        # Save embeddings
+                        np.save(
+                            file=os.path.join(
+                                self.store_path,
+                                "patch_embeddings",
+                                "virchow",
+                                patch_str,
+                                ".".join(wsi_path.split(".")[:-1]),
+                            ),
+                            arr=patch_embeddings,
                         )
 
                     elif key == "virchow_prism":
@@ -1340,23 +1492,6 @@ class MultiProcessPipeline:
                             ),
                             arr=patch_embeddings,
                         )
-
-                # Store coordinates
-                coords_list = np.concatenate(coords_list, axis=0)
-                np.save(
-                    file=os.path.join(
-                        self.store_path,
-                        "coords",
-                        patch_str,
-                        ".".join(wsi_path.split(".")[:-1]),
-                    ),
-                    arr=coords_list,
-                )
-
-            # Clean memory
-            collection = gc.collect()
-            cuda_empty_cache()
-            logging.info(f"Collected items {collection}")
 
             # If we enabled observability, export 1 more WSI processed
             if self.wsi_counter is not None:
@@ -1480,6 +1615,17 @@ class MultiProcessPipeline:
                         self.receive_queues_dict[model],
                     ),
                 )
+
+            elif model == "conch":
+                p = torch_mp.Process(
+                    target=self.process_conch,
+                    args=(
+                        self.devices[i],
+                        self.sender_queues_dict[model],
+                        self.receive_queues_dict[model],
+                    ),
+                )
+
             elif model == "conch_titan":
                 p = torch_mp.Process(
                     target=self.process_conch_titan,
@@ -1489,6 +1635,17 @@ class MultiProcessPipeline:
                         self.receive_queues_dict[model],
                     ),
                 )
+
+            elif model == "virchow":
+                p = torch_mp.Process(
+                    target=self.process_virchow,
+                    args=(
+                        self.devices[i],
+                        self.sender_queues_dict[model],
+                        self.receive_queues_dict[model],
+                    ),
+                )
+
             elif model == "virchow_prism":
                 p = torch_mp.Process(
                     target=self.process_virchow_prism,
@@ -1498,6 +1655,7 @@ class MultiProcessPipeline:
                         self.receive_queues_dict[model],
                     ),
                 )
+
             elif model == "gigapath":
                 p = torch_mp.Process(
                     target=self.process_gigapath,

@@ -83,7 +83,9 @@ MODEL_DICT = {
 
 MP_MODELS = [
     "keep",
+    "conch",
     "conch_titan",
+    "virchow",
     "virchow_prism",
     "gigapath",
     "musk",
@@ -391,6 +393,13 @@ class MultiProcPipelineSettings(PipelineSettings):
                 raise ValueError(
                     f"model '{model}' is not implemented, available models are: {MP_MODELS}"
                 )
+
+        # Remove duplicates
+        if "conch" in models_to_use and "conch_titan" in models_to_use:
+            models_to_use.remove("conch")
+
+        if "virchow" in models_to_use and "virchow_prism" in models_to_use:
+            models_to_use.remove("virchow")
 
         # Remove models that are not implemented to extract embeddings
         models_to_use = [
