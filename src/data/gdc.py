@@ -368,14 +368,14 @@ class GDCWrapper:
             total=total_size,
             unit="B",
             unit_scale=True,
+            unit_divisor=1024,
             desc=f"Downloading WSI {slide_id}",
             file=sys.stdout,
         ) as progress_bar:
             with open(os.path.join(dir_path, filename), "wb") as f:
-                for data in response.iter_content(chunk_size=1024):
-                    progress_bar.update(len(data))
+                for data in response.iter_content(chunk_size=1048576):  # 1MB
                     f.write(data)
-                    f.flush()
+                    progress_bar.update(len(data))
 
         if check_md5_at_end:
             is_correct = check_md5(
