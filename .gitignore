@@ -14,7 +14,7 @@ wheels/
 .ruff_cache
 
 # Env files (unless specifically pushed)
-.env
+*.env
 .secrets.baseline
 
 #For now

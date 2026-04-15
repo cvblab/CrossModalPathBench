@@ -11,7 +11,7 @@
 # Other
 .python-version
 .venv
-.env
+*.env
 *.md
 LICENSE
 docker-compose.yaml

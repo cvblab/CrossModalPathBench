@@ -10,7 +10,7 @@ from requests.exceptions import HTTPError, ConnectionError, ConnectTimeout
 
 
 from src.data.gdc import GDCWrapper
-from src.data.load_data import load_wsi, prepare_csv
+from src.data.load_data import prepare_csv
 
 import src.models.models as model_utils
 import src.models.forwards as model_forwards
@@ -678,22 +678,10 @@ class Pipeline:
                     logging.error(f"Skipping WSI {slide_id}")
                     continue
 
-                # Load WSI if everything went well, here there is not a try except, because we directly downloaded it and checked md5.
-                # There shouldn't be any errors...
-                try:
-                    wsi = load_wsi(
-                        path=os.path.join(self.store_path, "temp", slide_id + ".svs"),
-                    )
-
-                # But just in case
-                except Exception as e:
-                    logging.exception(
-                        f"Unexpected exception when loading WSI {slide_id} - Details: {e}"
-                    )
-                    continue
-
                 if self.enable_observability:
                     self.status.set(2)
+
+                # TODO: Check WSI format before running models
 
                 # Add slide to index of metadata
                 self.metadata_index.append(slide_id)
@@ -736,14 +724,11 @@ class Pipeline:
                     ):
                         coords_list, patch_embedding_list = [], []
                         extractor = PatchExtractor(
-                            wsi=wsi,
+                            wsi_path=os.path.join(
+                                self.store_path, "temp", slide_id + ".svs"
+                            ),
                             patch_size=patch_size,
                             img_transforms=img_transforms,
-                            area_threshold=self.area_threshold,
-                            hole_area_threshold=self.hole_area_threshold,
-                            max_holes=self.max_holes,
-                            white_threshold=self.white_threshold,
-                            black_threshold=self.black_threshold,
                         )
 
                         # e.g. 256x256
@@ -874,39 +859,13 @@ class Pipeline:
                         desc="Extracting embeddings from WSI directory...",
                     )
                 ):
-                    # Try to load
-                    try:
-                        wsi = load_wsi(
-                            path=os.path.join(self.wsi_directory, wsi_path),
-                            repair_store_path=os.path.join(
-                                self.store_path, "temp", wsi_path
-                            ),
-                        )
-
-                    # In case of error, do not stop pipeline, just skip it
-                    except Exception as e:
-                        logging.exception(
-                            f"Unexpected exception when loading WSI {wsi_path} - Details: {e}"
-                        )
-
-                        # If observability is on, increment error counter, also, don't count the same error twice, just on the first model
-                        if self.error_counter is not None and model_index == 0:
-                            self.error_counter.inc(1)
-
-                        continue
-
                     # Generate patches and embed
                     for patch_size in self.patch_sizes:
                         coords_list, patch_embedding_list = [], []
                         extractor = PatchExtractor(
-                            wsi=wsi,
+                            wsi_path=os.path.join(self.wsi_directory, wsi_path),
                             patch_size=patch_size,
                             img_transforms=img_transforms,
-                            area_threshold=self.area_threshold,
-                            hole_area_threshold=self.hole_area_threshold,
-                            max_holes=self.max_holes,
-                            white_threshold=self.white_threshold,
-                            black_threshold=self.black_threshold,
                         )
 
                         # e.g. 256x256

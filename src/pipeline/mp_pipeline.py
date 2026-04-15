@@ -10,7 +10,7 @@ from requests.exceptions import HTTPError, ConnectionError, ConnectTimeout
 
 
 from src.data.gdc import GDCWrapper
-from src.data.load_data import load_wsi, prepare_csv
+from src.data.load_data import prepare_csv
 
 import src.models.models as model_utils
 import src.models.forwards as model_forwards
@@ -451,6 +451,7 @@ class MultiProcessPipeline:
 
                 # If we receive None, we stop
                 if batch is None:
+                    print("keep none")
                     return
 
                 batch = batch[0]
@@ -510,6 +511,7 @@ class MultiProcessPipeline:
 
                 # If we receive None, we stop
                 if batch is None:
+                    print("conch none")
                     return
 
                 batch = batch[0]
@@ -525,7 +527,7 @@ class MultiProcessPipeline:
 
                     sender_queue.put(patch_embedding_list, block=True)
                     patch_embedding_list = []
-                    
+
                     continue
 
                 # Transform to tensor and forward
@@ -536,7 +538,6 @@ class MultiProcessPipeline:
                 patch_embedding_list.append(patch_embeddings)
 
         return
-
 
     @staticmethod
     def process_conch_titan(
@@ -632,6 +633,7 @@ class MultiProcessPipeline:
 
                 # If we receive None, we stop
                 if batch is None:
+                    print("virchow none")
                     return
 
                 batch = batch[0]
@@ -646,7 +648,7 @@ class MultiProcessPipeline:
 
                     sender_queue.put(patch_embedding_list, block=True)
                     patch_embedding_list = []
-                    
+
                     continue
 
                 # Transform to tensor and forward
@@ -917,20 +919,6 @@ class MultiProcessPipeline:
                 logging.error(f"Skipping WSI {slide_id}")
                 continue
 
-            # Load WSI if everything went well, here there is not a try except, because we directly downloaded it and checked md5.
-            # There shouldn't be any errors...
-            try:
-                wsi = load_wsi(
-                    path=os.path.join(self.store_path, "temp", slide_id + ".svs"),
-                )
-
-            # But just in case
-            except Exception as e:
-                logging.exception(
-                    f"Unexpected exception when loading WSI {slide_id} - Details: {e}"
-                )
-                continue
-
             if self.enable_observability:
                 self.status.set(2)
 
@@ -938,13 +926,8 @@ class MultiProcessPipeline:
             for patch_size in tqdm(self.patch_sizes, desc="Extracting embeddings..."):
                 coords_list = []
                 extractor = PatchExtractor(
-                    wsi=wsi,
+                    wsi_path=os.path.join(self.store_path, "temp", slide_id + ".svs"),
                     patch_size=patch_size,
-                    area_threshold=self.area_threshold,
-                    hole_area_threshold=self.hole_area_threshold,
-                    max_holes=self.max_holes,
-                    white_threshold=self.white_threshold,
-                    black_threshold=self.black_threshold,
                 )
 
                 # e.g. 256x256
@@ -967,26 +950,26 @@ class MultiProcessPipeline:
                 # There are no more patches left, send whatever each model needs
                 for key, sender_queue in self.sender_queues_dict.items():
                     if key == "keep":
-                        sender_queue.put((report,), block = True)
+                        sender_queue.put((report,), block=True)
                     elif key == "conch":
-                        sender_queue.put(("save",), block = True)
+                        sender_queue.put(("save",), block=True)
                     elif key == "conch_titan":
-                        sender_queue.put((coords, report, patch_size), block = True)
+                        sender_queue.put((coords, report, patch_size), block=True)
                     elif key == "virchow":
-                        sender_queue.put(("save",), block = True)
+                        sender_queue.put(("save",), block=True)
                     elif key == "virchow_prism":
-                        sender_queue.put((report,), block = True)
+                        sender_queue.put((report,), block=True)
                     elif key == "gigapath":
-                        sender_queue.put((coords_list, patch_size), block = True)
+                        sender_queue.put((coords_list, patch_size), block=True)
                     elif key == "musk":
-                        sender_queue.put((report,), block = True)
+                        sender_queue.put((report,), block=True)
                     elif key == "histgen_dino":
-                        sender_queue.put(("save"), block = True)
+                        sender_queue.put(("save"), block=True)
 
                 # Save the coords
                 np.save(
-                    file = os.path.join(self.store_path, "coords", patch_str, slide_id),
-                    arr = coords_list,
+                    file=os.path.join(self.store_path, "coords", patch_str, slide_id),
+                    arr=coords_list,
                 )
 
                 # Now we receive the embeddings, and save them, depending on what each model outputs
@@ -1241,36 +1224,12 @@ class MultiProcessPipeline:
                 desc="Extracting embeddings from WSI directory...",
             )
         ):
-            # Try to load
-            try:
-                wsi = load_wsi(
-                    path=os.path.join(self.wsi_directory, wsi_path),
-                    repair_store_path=os.path.join(self.store_path, "temp", wsi_path),
-                )
-
-            # In case of error, do not stop pipeline, just skip it
-            except Exception as e:
-                logging.exception(
-                    f"Unexpected exception when loading WSI {wsi_path} - Details: {e}"
-                )
-
-                # If observability is on, increment error counter, also, don't count the same error twice, just on the first model
-                if self.error_counter is not None:
-                    self.error_counter.inc(1)
-
-                continue
-
             # Generate patches and put them in queue
             for patch_size in tqdm(self.patch_sizes, desc="Extracting embeddings..."):
                 coords_list = []
                 extractor = PatchExtractor(
-                    wsi=wsi,
+                    wsi_path=os.path.join(self.wsi_directory, wsi_path),
                     patch_size=patch_size,
-                    area_threshold=self.area_threshold,
-                    hole_area_threshold=self.hole_area_threshold,
-                    max_holes=self.max_holes,
-                    white_threshold=self.white_threshold,
-                    black_threshold=self.black_threshold,
                 )
 
                 # e.g. 256x256
@@ -1339,6 +1298,8 @@ class MultiProcessPipeline:
                         )
 
                     elif key == "conch":
+                        patch_embeddings = receive_queue.get(block=True)
+
                         # Save embeddings
                         np.save(
                             file=os.path.join(
@@ -1493,6 +1454,9 @@ class MultiProcessPipeline:
                             arr=patch_embeddings,
                         )
 
+                    logging.info(
+                        f"DONE: Index: {idx + 1}, model {key}, patch_size {patch_str}"
+                    )
             # If we enabled observability, export 1 more WSI processed
             if self.wsi_counter is not None:
                 self.wsi_counter.inc(1)
@@ -1527,6 +1491,8 @@ class MultiProcessPipeline:
                         sender_queue.put((None, report, None), block=True)
                     elif key == "musk":
                         sender_queue.put((report,), block=True)
+                    else:
+                        continue
 
                 # Now we receive the embeddings, and save them, depending on what each model outputs
                 for key, receive_queue in self.receive_queues_dict.items():
@@ -1569,6 +1535,9 @@ class MultiProcessPipeline:
                             ),
                             arr=report_embedding,
                         )
+
+                    else:
+                        continue
 
                     logging.info(f"Report processed: Index: {report_idx + 1}")
 

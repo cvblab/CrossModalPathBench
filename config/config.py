@@ -261,13 +261,6 @@ class PipelineSettings(BaseSettings):
 
     batch_size: int | None = Field(default=32, alias="BATCH_SIZE")
 
-    # Patch extractor parameters
-    area_threshold: int | None = Field(default=10, alias="AREA_THRESHOLD")
-    hole_area_threshold: int | None = Field(default=16, alias="HOLE_AREA_THRESHOLD")
-    max_holes: int | None = Field(default=8, alias="MAX_HOLES")
-    white_threshold: int | None = Field(default=5, alias="WHITE_THRESHOLD")
-    black_threshold: int | None = Field(default=40, alias="BLACK_THRESHOLD")
-
     # Arguments for GDCWrapper
     max_retries: int | None = Field(default=5, alias="MAX_RETRIES")
 

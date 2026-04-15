@@ -38,12 +38,6 @@ if __name__ == "__main__":
         bind_address=mp_settings.bind_address,
         push_gateway_url=mp_settings.push_gateway_url,
         push_gateway_job=mp_settings.push_gateway_job,
-        # kwargs for PatchExtractor
-        area_threshold=mp_settings.area_threshold,
-        hole_area_threshold=mp_settings.area_threshold,
-        max_holes=mp_settings.max_holes,
-        white_threshold=mp_settings.white_threshold,
-        black_threshold=mp_settings.black_threshold,
         # Arguments for GDCWrapper
         max_retries=mp_settings.max_retries,
     )

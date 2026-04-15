@@ -54,12 +54,6 @@ def main():
         bind_address=settings.bind_address,
         push_gateway_url=settings.push_gateway_url,
         push_gateway_job=settings.push_gateway_job,
-        # kwargs for PatchExtractor
-        area_threshold=settings.area_threshold,
-        hole_area_threshold=settings.area_threshold,
-        max_holes=settings.max_holes,
-        white_threshold=settings.white_threshold,
-        black_threshold=settings.black_threshold,
         # Arguments for GDCWrapper
         max_retries=settings.max_retries,
     )

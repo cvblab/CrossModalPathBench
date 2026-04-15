@@ -1,3 +1,8 @@
+import sys
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).parent.parent))
+
 import pytest
 
 
@@ -22,10 +27,14 @@ import pytest
         "cv2",
         "sentencepiece",
         "fairscale",
-        "musk",
-        "gigapath",
         "timm",
         "re",
+        # Repos
+        "CLAM.WholeSlideImage",
+        "HistGen.dinov2.vision_transformer",
+        "llava.model.builder",
+        "musk",
+        "gigapath",
     ],
 )
 def test_module_import(module_name):
