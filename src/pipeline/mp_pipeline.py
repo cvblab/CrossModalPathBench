@@ -41,13 +41,14 @@ class MultiProcessPipeline:
     def __init__(
         self,
         models_to_use: Iterable[str],
-        store_path: str,
+        pipeline_store_path: str,
         patch_sizes: Iterable[int],
         devices: Iterable[str],
         tcga_wsi_report_dataframe: str = None,
         wsi_directory: str = None,
         report_dataframe: str = None,
-        batch_size: int = 32,
+        patch_batch_size: int = 32,
+        download_batch_size: int = 5,
         enable_observability: bool = False,
         exporter_port: int = 9090,
         **kwargs,
@@ -94,27 +95,22 @@ class MultiProcessPipeline:
         )
 
         self.models_to_use = models_to_use
-        self.store_path = store_path
+        self.store_path = pipeline_store_path
         self.patch_sizes = patch_sizes
-        self.batch_size = batch_size
+        self.patch_batch_size = patch_batch_size
+        self.slide_batch_size = kwargs.get("slide_batch_size", 8)
+        self.download_batch_size = download_batch_size
+        self.max_workers = kwargs.get("max_workers", 2)
         self.devices = devices
 
-        # Arguments for Patch Extractor
-        self.area_threshold = kwargs.get("area_threshold", 100)
-        self.hole_area_threshold = kwargs.get("hole_area_threshold", 16)
-        self.max_holes = kwargs.get("max_holes", 8)
-        self.white_threshold = kwargs.get("white_threshold", 15)
-        self.black_threshold = kwargs.get("black_threshold", 50)
-
         # Arguments for GDCWrapper
-        self.max_retries = kwargs.get("max_retries", 5)
+        self.max_retries = kwargs.get("max_retries", 10)
 
-        # TODO: Enable TLS (certfile... etc)
         self.enable_observability = enable_observability
         if self.enable_observability:
             self.registry = CollectorRegistry()
 
-            self.tcga_counter = Counter(
+            self.tcga_counter = Gauge(
                 name="tcga_counter",
                 documentation="The number of TCGA WSI processed so far",
                 registry=self.registry,
@@ -451,7 +447,6 @@ class MultiProcessPipeline:
 
                 # If we receive None, we stop
                 if batch is None:
-                    print("keep none")
                     return
 
                 batch = batch[0]
@@ -511,7 +506,6 @@ class MultiProcessPipeline:
 
                 # If we receive None, we stop
                 if batch is None:
-                    print("conch none")
                     return
 
                 batch = batch[0]
@@ -633,7 +627,6 @@ class MultiProcessPipeline:
 
                 # If we receive None, we stop
                 if batch is None:
-                    print("virchow none")
                     return
 
                 batch = batch[0]
@@ -903,311 +896,347 @@ class MultiProcessPipeline:
         logger.setLevel(logging.INFO)
         logger.addHandler(qh)
 
-        for idx, (slide_id, report) in enumerate(
-            zip(
-                self.tcga_wsi_report_dataframe["slide_id"].values,
-                self.tcga_wsi_report_dataframe["report"].values,
-            )
+        def batch_tcga_df(tcga_df, batch_size):
+            """Helper function that returns batch of the tcga dataframe"""
+            for i in range(0, len(tcga_df), batch_size):
+                yield [
+                    (slide_id, report)
+                    for slide_id, report, _ in tcga_df.iloc[i : i + batch_size].values
+                ]
+
+        wsi_count = 0
+        # Get batches of slide ids and reports
+        for batch in batch_tcga_df(
+            self.tcga_wsi_report_dataframe, batch_size=self.slide_batch_size
         ):
+            # Get slide ids and reports of the batch
+            slide_ids = [elem[0] for elem in batch]
+            reports = [elem[1] for elem in batch]
+
             # Attempt download
             if self.enable_observability:
                 self.status.set(1)
 
-            continue_loop = self.attempt_download(slide_id)
+            # Download batch of slides
+            slide_uuids, total_errors = GDCWrapper.parallel_download(
+                slide_ids=slide_ids,
+                dir_path=os.path.join(self.store_path, "temp"),
+                batch_size=self.download_batch_size,
+                max_workers=self.max_workers,
+                retries=self.max_retries,
+            )
 
-            if not continue_loop:
-                logging.error(f"Skipping WSI {slide_id}")
-                continue
+            if self.error_counter is not None:
+                self.error_counter.inc(total_errors)
 
             if self.enable_observability:
                 self.status.set(2)
 
-            # Generate patches and put them in queue
-            for patch_size in tqdm(self.patch_sizes, desc="Extracting embeddings..."):
-                coords_list = []
-                extractor = PatchExtractor(
-                    wsi_path=os.path.join(self.store_path, "temp", slide_id + ".svs"),
-                    patch_size=patch_size,
-                )
-
-                # e.g. 256x256
-                patch_str = str(patch_size) + "x" + str(patch_size)
-
-                # Get patches, and send
-                for coords, patch in extractor.batch_generate_patches(
-                    batch_size=self.batch_size
-                ):
-                    # Append coordinates of the patch
-                    coords_list.append(coords)
-
-                    for sender_queue in self.sender_queues_dict.values():
-                        sender_queue.put((patch,), block=True)
-
-                # Transform the coords to tensor to make torch multiprocessing serialize tensor
-                coords_list = np.concatenate(coords_list, axis=0)
-                coords = torch_from_numpy(coords_list)
-
-                # There are no more patches left, send whatever each model needs
-                for key, sender_queue in self.sender_queues_dict.items():
-                    if key == "keep":
-                        sender_queue.put((report,), block=True)
-                    elif key == "conch":
-                        sender_queue.put(("save",), block=True)
-                    elif key == "conch_titan":
-                        sender_queue.put((coords, report, patch_size), block=True)
-                    elif key == "virchow":
-                        sender_queue.put(("save",), block=True)
-                    elif key == "virchow_prism":
-                        sender_queue.put((report,), block=True)
-                    elif key == "gigapath":
-                        sender_queue.put((coords_list, patch_size), block=True)
-                    elif key == "musk":
-                        sender_queue.put((report,), block=True)
-                    elif key == "histgen_dino":
-                        sender_queue.put(("save"), block=True)
-
-                # Save the coords
-                np.save(
-                    file=os.path.join(self.store_path, "coords", patch_str, slide_id),
-                    arr=coords_list,
-                )
-
-                # Now we receive the embeddings, and save them, depending on what each model outputs
-                for key, receive_queue in self.receive_queues_dict.items():
-                    if key == "keep":
-                        patch_embeddings, report_embedding = receive_queue.get(
-                            block=True
-                        )
-
-                        # Save embeddings
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "patch_embeddings",
-                                "keep",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=patch_embeddings,
-                        )
-
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "report_embeddings",
-                                "keep",
-                                slide_id,
-                            ),
-                            arr=report_embedding,
-                        )
-
-                    elif key == "conch":
-                        patch_embeddings = receive_queue.get(block=True)
-
-                        # Save embeddings
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "patch_embeddings",
-                                "conch",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=patch_embeddings,
-                        )
-
-                    elif key == "conch_titan":
-                        patch_embeddings, slide_embedding, report_embedding = (
-                            receive_queue.get(block=True)
-                        )
-
-                        # Save embeddings
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "patch_embeddings",
-                                "conch",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=patch_embeddings,
-                        )
-
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "slide_embeddings",
-                                "titan",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=slide_embedding,
-                        )
-
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "report_embeddings",
-                                "titan",
-                                slide_id,
-                            ),
-                            arr=report_embedding,
-                        )
-
-                    elif key == "virchow":
-                        patch_embeddings = receive_queue.get(block=True)
-
-                        # Save embeddings
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "patch_embeddings",
-                                "virchow",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=patch_embeddings,
-                        )
-
-                    elif key == "virchow_prism":
-                        (
-                            patch_embeddings,
-                            slide_embedding,
-                            slide_latents,
-                            report_embedding,
-                        ) = receive_queue.get(block=True)
-
-                        # Save embeddings
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "patch_embeddings",
-                                "virchow",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=patch_embeddings,
-                        )
-
-                        # Slide embedding
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "slide_embeddings",
-                                "prism",
-                                "slide_embedding",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=slide_embedding,
-                        )
-
-                        # Slide latents
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "slide_embeddings",
-                                "prism",
-                                "slide_latents",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=slide_latents,
-                        )
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "report_embeddings",
-                                "prism",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=report_embedding,
-                        )
-
-                    elif key == "gigapath":
-                        patch_embeddings, slide_embedding = receive_queue.get(
-                            block=True
-                        )
-                        # Save embeddings
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "patch_embeddings",
-                                "gigapath_patch",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=patch_embeddings,
-                        )
-
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "slide_embeddings",
-                                "gigapath_slide",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=slide_embedding,
-                        )
-
-                    elif key == "musk":
-                        patch_embeddings, report_embedding = receive_queue.get(
-                            block=True
-                        )
-                        # Save embeddings
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "patch_embeddings",
-                                "musk",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=patch_embeddings,
-                        )
-
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "report_embeddings",
-                                "musk",
-                                slide_id,
-                            ),
-                            arr=report_embedding,
-                        )
-
-                    elif key == "histgen_dino":
-                        patch_embeddings = receive_queue.get(block=True)
-
-                        # Save embeddings
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "patch_embeddings",
-                                "histgen_dino",
-                                patch_str,
-                                slide_id,
-                            ),
-                            arr=patch_embeddings,
-                        )
-
+            # GDC-Client makes a directory with the name of the uuid and stores the .svs inside
+            for slide_id, report, slide_uuid in zip(slide_ids, reports, slide_uuids):
+                # Some slide uuids might be None (no file available)
+                if slide_uuid is None:
+                    wsi_count += 1
                     logging.info(
-                        f"DONE: Index: {idx + 1}, model {key}, patch_size {patch_str}"
+                        f"Skipping {slide_id} - file unavailable ({wsi_count} / {len(self.tcga_wsi_report_dataframe)})"
+                    )
+                    continue
+
+                wsi_path = os.path.join(
+                    self.store_path, "temp", slide_uuid, slide_id + ".svs"
+                )
+
+                # Generate patches and put them in queue
+                for patch_size in tqdm(
+                    self.patch_sizes, desc="Extracting embeddings..."
+                ):
+                    coords_list = []
+                    extractor = PatchExtractor(
+                        wsi_path=wsi_path,
+                        patch_size=patch_size,
                     )
 
-            # Remove temporary WSI
-            os.remove(path=os.path.join(self.store_path, "temp", slide_id + ".svs"))
+                    # e.g. 256x256
+                    patch_str = str(patch_size) + "x" + str(patch_size)
 
-            # If we enabled observability, export 1 more WSI processed
-            if self.tcga_counter is not None:
-                self.tcga_counter.inc(1)
+                    # Get patches, and send
+                    for coords, patch in extractor.batch_generate_patches(
+                        batch_size=self.patch_batch_size
+                    ):
+                        # Append coordinates of the patch
+                        coords_list.append(coords)
 
-            # Also, log info
-            logging.info(
-                f"WSI {slide_id} processed: ({idx + 1} / {len(self.tcga_wsi_report_dataframe)})"
-            )
+                        for sender_queue in self.sender_queues_dict.values():
+                            sender_queue.put((patch,), block=True)
+
+                    # Transform the coords to tensor to make torch multiprocessing serialize tensor
+                    coords_list = np.concatenate(coords_list, axis=0)
+                    coords = torch_from_numpy(coords_list)
+
+                    # There are no more patches left, send whatever each model needs
+                    for key, sender_queue in self.sender_queues_dict.items():
+                        if key == "keep":
+                            sender_queue.put((report,), block=True)
+                        elif key == "conch":
+                            sender_queue.put(("save",), block=True)
+                        elif key == "conch_titan":
+                            sender_queue.put((coords, report, patch_size), block=True)
+                        elif key == "virchow":
+                            sender_queue.put(("save",), block=True)
+                        elif key == "virchow_prism":
+                            sender_queue.put((report,), block=True)
+                        elif key == "gigapath":
+                            sender_queue.put((coords_list, patch_size), block=True)
+                        elif key == "musk":
+                            sender_queue.put((report,), block=True)
+                        elif key == "histgen_dino":
+                            sender_queue.put(("save"), block=True)
+
+                    # Save the coords
+                    np.save(
+                        file=os.path.join(
+                            self.store_path, "coords", patch_str, slide_id
+                        ),
+                        arr=coords_list,
+                    )
+
+                    # Now we receive the embeddings, and save them, depending on what each model outputs
+                    for key, receive_queue in self.receive_queues_dict.items():
+                        if key == "keep":
+                            patch_embeddings, report_embedding = receive_queue.get(
+                                block=True
+                            )
+
+                            # Save embeddings
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "patch_embeddings",
+                                    "keep",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=patch_embeddings,
+                            )
+
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "report_embeddings",
+                                    "keep",
+                                    slide_id,
+                                ),
+                                arr=report_embedding,
+                            )
+
+                        elif key == "conch":
+                            patch_embeddings = receive_queue.get(block=True)
+
+                            # Save embeddings
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "patch_embeddings",
+                                    "conch",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=patch_embeddings,
+                            )
+
+                        elif key == "conch_titan":
+                            patch_embeddings, slide_embedding, report_embedding = (
+                                receive_queue.get(block=True)
+                            )
+
+                            # Save embeddings
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "patch_embeddings",
+                                    "conch",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=patch_embeddings,
+                            )
+
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "slide_embeddings",
+                                    "titan",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=slide_embedding,
+                            )
+
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "report_embeddings",
+                                    "titan",
+                                    slide_id,
+                                ),
+                                arr=report_embedding,
+                            )
+
+                        elif key == "virchow":
+                            patch_embeddings = receive_queue.get(block=True)
+
+                            # Save embeddings
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "patch_embeddings",
+                                    "virchow",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=patch_embeddings,
+                            )
+
+                        elif key == "virchow_prism":
+                            (
+                                patch_embeddings,
+                                slide_embedding,
+                                slide_latents,
+                                report_embedding,
+                            ) = receive_queue.get(block=True)
+
+                            # Save embeddings
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "patch_embeddings",
+                                    "virchow",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=patch_embeddings,
+                            )
+
+                            # Slide embedding
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "slide_embeddings",
+                                    "prism",
+                                    "slide_embedding",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=slide_embedding,
+                            )
+
+                            # Slide latents
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "slide_embeddings",
+                                    "prism",
+                                    "slide_latents",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=slide_latents,
+                            )
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "report_embeddings",
+                                    "prism",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=report_embedding,
+                            )
+
+                        elif key == "gigapath":
+                            patch_embeddings, slide_embedding = receive_queue.get(
+                                block=True
+                            )
+                            # Save embeddings
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "patch_embeddings",
+                                    "gigapath_patch",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=patch_embeddings,
+                            )
+
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "slide_embeddings",
+                                    "gigapath_slide",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=slide_embedding,
+                            )
+
+                        elif key == "musk":
+                            patch_embeddings, report_embedding = receive_queue.get(
+                                block=True
+                            )
+                            # Save embeddings
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "patch_embeddings",
+                                    "musk",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=patch_embeddings,
+                            )
+
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "report_embeddings",
+                                    "musk",
+                                    slide_id,
+                                ),
+                                arr=report_embedding,
+                            )
+
+                        elif key == "histgen_dino":
+                            patch_embeddings = receive_queue.get(block=True)
+
+                            # Save embeddings
+                            np.save(
+                                file=os.path.join(
+                                    self.store_path,
+                                    "patch_embeddings",
+                                    "histgen_dino",
+                                    patch_str,
+                                    slide_id,
+                                ),
+                                arr=patch_embeddings,
+                            )
+
+                        logging.info(
+                            f"DONE - ID: {slide_id}, model: {key}, patch_size: {patch_str}"
+                        )
+
+                # Remove temporary WSI, the whole folder
+                shutil.rmtree(os.path.join(self.store_path, "temp", slide_uuid))
+                wsi_count += 1
+
+                # If we enabled observability, export 1 more WSI processed
+                if self.tcga_counter is not None:
+                    self.tcga_counter.set(wsi_count)
+
+                # Also, log info
+                logging.info(
+                    f"WSI {slide_id} processed: ({wsi_count} / {len(self.tcga_wsi_report_dataframe)})"
+                )
 
         return
 
@@ -1237,7 +1266,7 @@ class MultiProcessPipeline:
 
                 # Get patches, and send
                 for coords, patch in extractor.batch_generate_patches(
-                    batch_size=self.batch_size
+                    batch_size=self.patch_batch_size
                 ):
                     # Append coordinates of the patch
                     coords_list.append(coords)
@@ -1455,7 +1484,7 @@ class MultiProcessPipeline:
                         )
 
                     logging.info(
-                        f"DONE: Index: {idx + 1}, model {key}, patch_size {patch_str}"
+                        f"DONE - NAME: {wsi_path}, model {key}, patch_size {patch_str}"
                     )
             # If we enabled observability, export 1 more WSI processed
             if self.wsi_counter is not None:

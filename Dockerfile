@@ -28,6 +28,7 @@ RUN apt install libvips libvips-tools libvips-dev libopenslide-dev -y
 
 # Install project dependencies
 RUN uv sync --frozen --no-install-project
+RUN uv add faiss-cpu==1.13.2
 
 # Include system site packages to allow uv to detect PyTorch installed as system packages (is already in the image)
 RUN sed -i 's/include-system-site-packages = false/include-system-site-packages = true/' .venv/pyvenv.cfg

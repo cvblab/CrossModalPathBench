@@ -44,17 +44,20 @@ from prometheus_client import (
 
 
 # TODO: Add exception handling and check if paths exist
+# TODO: Change PipelineSettings and MPPipelineSettings
+# todo: change docs of here to patch and download batch size
 class Pipeline:
     def __init__(
         self,
         models_to_use: Iterable[str],
-        store_path: str,
+        pipeline_store_path: str,
         patch_sizes: Iterable[int],
         device: str,
         tcga_wsi_report_dataframe: str = None,
         wsi_directory: str = None,
         report_dataframe: str = None,
-        batch_size: int = 32,
+        patch_batch_size: int = 32,
+        download_batch_size: int = 5,
         enable_observability: bool = False,
         exporter_port: int = 9090,
         **kwargs,
@@ -101,17 +104,13 @@ class Pipeline:
         )
 
         self.models_to_use = models_to_use
-        self.store_path = store_path
+        self.store_path = pipeline_store_path
         self.patch_sizes = patch_sizes
-        self.batch_size = batch_size
+        self.patch_batch_size = patch_batch_size
+        self.slide_batch_size = kwargs.get("slide_batch_size", 8)
+        self.download_batch_size = download_batch_size
+        self.max_workers = kwargs.get("max_workers", 2)
         self.device = device
-
-        # Arguments for Patch Extractor
-        self.area_threshold = kwargs.get("area_threshold", 100)
-        self.hole_area_threshold = kwargs.get("hole_area_threshold", 16)
-        self.max_holes = kwargs.get("max_holes", 8)
-        self.white_threshold = kwargs.get("white_threshold", 15)
-        self.black_threshold = kwargs.get("black_threshold", 50)
 
         # Arguments for GDCWrapper
         self.max_retries = kwargs.get("max_retries", 5)
@@ -121,7 +120,7 @@ class Pipeline:
         if self.enable_observability:
             self.registry = CollectorRegistry()
 
-            self.tcga_counter = Counter(
+            self.tcga_counter = Gauge(
                 name="tcga_counter",
                 documentation="The number of TCGA WSI processed so far",
                 registry=self.registry,
@@ -657,31 +656,61 @@ class Pipeline:
 
         return
 
+    @torch.no_grad
     def _process_tcga(self) -> None:
         """
         Processes the tcga_wsi_report_dataframe
         """
-        # Disable gradients
-        with torch.no_grad():
-            for idx, (slide_id, report) in enumerate(
-                zip(
-                    self.tcga_wsi_report_dataframe["slide_id"].values,
-                    self.tcga_wsi_report_dataframe["report"].values,
-                )
-            ):
-                # Attempt download
-                if self.enable_observability:
-                    self.status.set(1)
-                continue_loop = self.attempt_download(slide_id)
 
-                if not continue_loop:
-                    logging.error(f"Skipping WSI {slide_id}")
+        def batch_tcga_df(tcga_df, batch_size):
+            """Helper function that returns batch of the tcga dataframe"""
+            for i in range(0, len(tcga_df), batch_size):
+                yield [
+                    (slide_id, report)
+                    for slide_id, report, _ in tcga_df.iloc[i : i + batch_size].values
+                ]
+
+        wsi_count = 0
+        # Get batches of slide ids and reports
+        for batch in batch_tcga_df(
+            self.tcga_wsi_report_dataframe, batch_size=self.slide_batch_size
+        ):
+            # Get slide ids and reports of the batch
+            slide_ids = [elem[0] for elem in batch]
+            reports = [elem[1] for elem in batch]
+
+            # Attempt download
+            if self.enable_observability:
+                self.status.set(1)
+
+            # Download batch of slides
+            slide_uuids, total_errors = GDCWrapper.parallel_download(
+                slide_ids=slide_ids,
+                dir_path=os.path.join(self.store_path, "temp"),
+                batch_size=self.download_batch_size,
+                max_workers=self.max_workers,
+                retries=self.max_retries,
+            )
+
+            if self.error_counter is not None:
+                self.error_counter.inc(total_errors)
+
+            if self.enable_observability:
+                self.status.set(2)
+
+            # GDC-Client makes a directory with the name of the uuid and stores the .svs inside
+            for slide_id, report, slide_uuid in zip(slide_ids, reports, slide_uuids):
+                # Some slide uuids might be None (no file available)
+                if slide_uuid is None:
+                    wsi_count += 1
+                    logging.info(
+                        f"Skipping {slide_id} - file unavailable ({wsi_count} / {len(self.tcga_wsi_report_dataframe)})"
+                    )
                     continue
 
-                if self.enable_observability:
-                    self.status.set(2)
-
-                # TODO: Check WSI format before running models
+                wsi_path = os.path.join(
+                    self.store_path, "temp", slide_uuid, slide_id + ".svs"
+                )
 
                 # Add slide to index of metadata
                 self.metadata_index.append(slide_id)
@@ -724,9 +753,7 @@ class Pipeline:
                     ):
                         coords_list, patch_embedding_list = [], []
                         extractor = PatchExtractor(
-                            wsi_path=os.path.join(
-                                self.store_path, "temp", slide_id + ".svs"
-                            ),
+                            wsi_path=wsi_path,
                             patch_size=patch_size,
                             img_transforms=img_transforms,
                         )
@@ -734,7 +761,7 @@ class Pipeline:
                         # e.g. 256x256
                         patch_str = str(patch_size) + "x" + str(patch_size)
                         logging.info(
-                            f"Index: {idx + 1}, current model {model_name}, patch_size {patch_str}"
+                            f"Index: {wsi_count}, current model {model_name}, patch_size {patch_str}"
                         )
 
                         # Before call batch_generate_patches(), we process PRISM, TITAN and gigapath_slide separately, because we gave img_transforms = None
@@ -773,7 +800,7 @@ class Pipeline:
                             break
 
                         for coords, patch in extractor.batch_generate_patches(
-                            batch_size=self.batch_size
+                            batch_size=self.patch_batch_size
                         ):
                             # Append coordinates of the patch
                             coords_list.append(coords)
@@ -819,16 +846,17 @@ class Pipeline:
                     gc.collect()
                     cuda_empty_cache()
 
-                # Remove temporary WSI
-                os.remove(path=os.path.join(self.store_path, "temp", slide_id + ".svs"))
+                # Remove temporary WSI, the whole folder
+                shutil.rmtree(os.path.join(self.store_path, "temp", slide_uuid))
+                wsi_count += 1
 
                 # If we enabled observability, export 1 more WSI processed
                 if self.tcga_counter is not None:
-                    self.tcga_counter.inc(1)
+                    self.tcga_counter.set(wsi_count)
 
                 # Also, log info
                 logging.info(
-                    f"WSI {slide_id} processed: ({idx + 1} / {len(self.tcga_wsi_report_dataframe)})"
+                    f"WSI {slide_id} processed: ({wsi_count} / {len(self.tcga_wsi_report_dataframe)})"
                 )
         return
 
@@ -909,7 +937,7 @@ class Pipeline:
                             continue
 
                         for coords, patch in extractor.batch_generate_patches(
-                            batch_size=self.batch_size
+                            batch_size=self.patch_batch_size
                         ):
                             # Append coordinates of the patch
                             coords_list.append(coords)

@@ -29,6 +29,8 @@ import pytest
         "fairscale",
         "timm",
         "re",
+        "faiss",
+        "torchmetrics",
         # Repos
         "CLAM.WholeSlideImage",
         "HistGen.dinov2.vision_transformer",

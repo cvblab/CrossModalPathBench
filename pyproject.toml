@@ -13,6 +13,7 @@ dependencies = [
     "environs==14.6.0",
     "fairscale>=0.4.13",
     "fastapi>=0.129.0",
+    "gdc-client",
     "gigapath",
     "httpx==0.24.0",
     "jsonlines==4.0.0",
@@ -56,6 +57,7 @@ override-dependencies = [
 [tool.uv.sources]
 musk = { git = "https://github.com/lilab-stanford/MUSK" }
 gigapath = { git = "https://github.com/prov-gigapath/prov-gigapath/" }
+gdc-client = { git = "https://github.com/NCI-GDC/gdc-client", rev = "8c9efd5062d157bdd5699cd10fdcc0eff74aa95d" }
 
 [tool.ruff]
 exclude = [

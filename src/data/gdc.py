@@ -3,13 +3,14 @@ from requests.exceptions import HTTPError, ConnectionError, ConnectTimeout
 from tqdm_loggable.auto import tqdm
 import os
 import sys
-from pathlib import Path
 import json
+import logging
 from typing import Iterable
 from pathlib import PosixPath
+import subprocess  # nosec B404
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
 
-# Adjust path to reach data and config
-sys.path.append(str(Path(__file__).parent.parent.parent))
 from config.config import (
     GDC_FILES_ENDPOINT,
     GDC_DATA_ENDPOINT,
@@ -288,6 +289,7 @@ class GDCWrapper:
         check_md5_at_end: bool = True,
     ) -> None | bool:
         """
+        *OUTDATED:*
         Downloads the WSI in .svs format given the slide_id, and a directory path and filename to store it.
         an API call will be done.
 
@@ -385,3 +387,122 @@ class GDCWrapper:
             return is_correct
 
         return
+
+    @staticmethod
+    def _download_batch(
+        slide_uuids: Iterable[str], dir_path: str | PosixPath, retries: int = 10
+    ):
+        """
+        Function for ThreadPool that download a WSI using gdc-client
+        :param slide_uuids: List of slide uuid of the WSIs
+        :param dir_path: Path where the WSI is stored
+        :param retries: Number of retries
+
+        :type slide_uuids: Iterable[str]
+        :type dir_path: str | PosixPath
+        :type retries: int
+        """
+
+        # Command for gdc-client
+        cmd = ["gdc-client", "download", "-d", dir_path, *slide_uuids, "--latest"]
+        error_count = 0
+
+        for attempt in range(1, retries + 1):
+            try:
+                # Keep in mind of CWE-78 if you run this code by yourself!
+                subprocess.run(cmd, check=True, shell=False)  # nosec B603
+
+                # Return success status and the number of errors encountered
+                return True, error_count, len(slide_uuids)
+            except subprocess.CalledProcessError as ce:
+                error_count += 1
+                if attempt < retries:
+                    time.sleep(30 * attempt)
+                    logging.error(
+                        f"Download attempt {attempt} failed.  Waiting {30 * attempt} seconds and retrying... Error: {ce}"
+                    )
+                else:
+                    logging.error(
+                        f"Max retries reached ({attempt} / {retries + 1}) reached. Skipping"
+                    )
+                    return False, error_count, len(slide_uuids)
+
+    @staticmethod
+    def parallel_download(
+        slide_ids: Iterable[str],
+        dir_path: str | PosixPath,
+        batch_size: int = 5,
+        max_workers: int = 2,
+        **kwargs,
+    ):
+        """
+        Downloads a batch of slides in parallel using gdc-client for better performance
+
+        :param slide_ids: List of the slide ids to download
+        :param dir_path: Path to store the WSIs
+        :param batch_size: The amount of batch downloads of slide_ids (len(slide_ids) / batch_size)
+        :param max_workers: How many parallel workers independently download batches
+
+        :type slide_ids: Iterable[str]
+        :type dir_path: str | PosixPath
+        :type batch_size: int
+        :type max_workers: int
+        """
+
+        def batch_list(lst, size):
+            """Helper function that yields batches of the list"""
+            for i in range(0, len(lst), size):
+                yield lst[i : i + size]
+
+        # For each slide, get slide data, raises PyDantic ValueError
+        slide_uuids = []
+        total_slides, total_errors = 0, 0
+        for slide_id in slide_ids:
+            try:
+                wsi_data = GDCWrapper.get_slide_data(slide_id).model_dump()["response"][
+                    "data"
+                ]["hits"][0]
+                slide_uuids.append(wsi_data["id"])
+            # EmptyHitList
+            except ValueError as ve:
+                logging.error(
+                    f"Empty hit list when downloading WSI {slide_id}, skipping - Details: {ve}"
+                )
+                slide_uuids.append(None)
+                total_errors += 1
+            except Exception as e:  # Unexpected exception
+                logging.exception(
+                    f"Unexpected Exception when getting WSI data {slide_id} - Details: {e}"
+                )
+                slide_uuids.append(None)
+                total_errors += 1
+
+        # Filter UUIDs that do not exist or raised an error
+        filtered_slide_uuids = [elem for elem in slide_uuids if elem is not None]
+
+        # Log how many slides are being downloaded
+        logging.info(
+            f"Attempting to download {len(filtered_slide_uuids)}/{len(slide_uuids)} slides"
+        )
+
+        # Make store directory
+        os.makedirs(dir_path, exist_ok=True)
+
+        # Divide slide_uuids into batches for parallel downloading
+        uuid_batches = list(batch_list(filtered_slide_uuids, batch_size))
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            download_results = [
+                executor.submit(GDCWrapper._download_batch, batch, dir_path, **kwargs)
+                for batch in uuid_batches
+            ]
+
+            for result in as_completed(download_results):
+                success, error_count, n_slides = result.result()
+                total_slides += n_slides
+                total_errors += error_count
+
+        logging.info(
+            f"Successfully Downloaded {total_slides}/{len(slide_uuids)} slides"
+        )
+        return slide_uuids, total_errors

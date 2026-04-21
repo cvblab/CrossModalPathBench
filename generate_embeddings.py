@@ -10,7 +10,6 @@ os.environ["PERCEIVER_MEM_EFF_ATTN"] = "false"
 from src.pipeline.pipeline import Pipeline
 
 from dotenv import load_dotenv
-from torch.cuda import is_available as cuda_is_available
 
 
 def main():
@@ -27,36 +26,19 @@ def main():
 
     # Parse .env
     try:
-        settings = PipelineSettings()
+        settings = PipelineSettings().model_dump()
+        settings["device"] = settings["devices"][0]
         logging.info("Arguments correctly parsed")
     except Exception as e:
         logging.critical(f"Configuration error {e}")
         return
 
-    file_log_path = os.path.join(settings.pipeline_store_path, "pipeline.log")
+    file_log_path = os.path.join(settings["pipeline_store_path"], "pipeline.log")
     file_handler = logging.FileHandler(file_log_path)
     logging.getLogger().addHandler(file_handler)
 
     # Create pipeline
-    pipeline = Pipeline(
-        # Required
-        models_to_use=settings.models_to_use,
-        store_path=settings.pipeline_store_path,
-        patch_sizes=settings.patch_sizes,
-        device=settings.devices[0] if cuda_is_available() else "cpu",
-        tcga_wsi_report_dataframe=settings.tcga_wsi_report_dataframe,
-        wsi_directory=settings.wsi_directory,
-        report_dataframe=settings.report_dataframe,
-        batch_size=settings.batch_size,
-        # Observability
-        enable_observability=settings.enable_observability,
-        exporter_port=settings.exporter_port,
-        bind_address=settings.bind_address,
-        push_gateway_url=settings.push_gateway_url,
-        push_gateway_job=settings.push_gateway_job,
-        # Arguments for GDCWrapper
-        max_retries=settings.max_retries,
-    )
+    pipeline = Pipeline(**settings)
 
     # Run it
     pipeline.begin()

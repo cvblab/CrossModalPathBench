@@ -250,6 +250,16 @@ class PipelineSettings(BaseSettings):
     tcga_wsi_report_dataframe: Path | None = Field(
         default=None, alias="TCGA_DATAFRAME_PATH"
     )
+    slide_batch_size: int | None = Field(
+        default=8, alias="SLIDE_BATCH_SIZE"
+    )  # How many slides in total to download
+    download_batch_size: int | None = Field(
+        default=4, alias="DOWNLOAD_BATCH_SIZE"
+    )  # How many slides go to each worker
+    max_workers: int | None = Field(
+        default=2, alias="MAX_WORKERS"
+    )  # How many slides are actually downloaded in parallel
+
     wsi_directory: Path | None = Field(default=None, alias="WSI_DIRECTORY_PATH")
     report_dataframe: Path | None = Field(default=None, alias="REPORT_DATAFRAME_PATH")
     enable_observability: bool = Field(default=False, alias="ENABLE_OBSERVABILITY")
@@ -259,7 +269,7 @@ class PipelineSettings(BaseSettings):
 
     push_gateway_job: str | None = Field(default=None, alias="PUSH_GATEWAY_JOB")
 
-    batch_size: int | None = Field(default=32, alias="BATCH_SIZE")
+    patch_batch_size: int | None = Field(default=32, alias="PATCH_BATCH_SIZE")
 
     # Arguments for GDCWrapper
     max_retries: int | None = Field(default=5, alias="MAX_RETRIES")
