@@ -73,7 +73,7 @@ def get_musk_patch_embeddings(
         image=patch.to(device),
         with_head=True,
         out_norm=False,  # We want to keep the original embedding
-        ms_aug=True,
+        ms_aug=False,
         return_global=True,
     )[0]
 
