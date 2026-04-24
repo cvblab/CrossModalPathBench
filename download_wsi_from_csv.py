@@ -1,13 +1,11 @@
 import os
 import sys
-
+import shutil
 import logging
 
 from src.data.gdc import GDCWrapper
 
-from requests import HTTPError, ConnectTimeout
 from argparse import ArgumentParser
-import time
 import pandas as pd
 
 parser = ArgumentParser()
@@ -34,8 +32,19 @@ parser.add_argument(
     type=int,
     dest="n_imgs",
     default=100,
-    help="Number of images to download (to control disk size). Set to -1 to download all",
+    help="Number of images to download as a batch",
 )
+
+parser.add_argument(
+    "-w",
+    "--max_workers",
+    required=False,
+    type=int,
+    dest="max_workers",
+    default=4,
+    help="Number of slides downloaded in parallel",
+)
+
 parser.add_argument(
     "-r",
     "--max_retries",
@@ -45,72 +54,6 @@ parser.add_argument(
     default=10,
     help="Maximum number of retries every download",
 )
-
-
-def attempt_download(slide_id: str, store_path: str, max_retries: int) -> bool:
-    """
-    Attempts to download a WSI from GDC
-
-    :param slide_id: The slide id
-    :type slide_id: str
-
-    :returns: True if the download is correct, False otherwise
-    """
-    # Attempt to download WSI in a temporary storage. Since there can be errors when downloading
-    # we have max_retries parameters
-    for retry in range(1, max_retries + 1):
-        # Attempt download
-        try:
-            correct_download = GDCWrapper.download_wsi(
-                slide_id=slide_id,
-                dir_path=store_path,
-                filename=slide_id,
-                check_md5_at_end=True,
-            )
-
-            # File downloaded, but wrong MD5
-            if not correct_download:
-                logging.error(
-                    f"Incorrect MD5 checksum of {slide_id}, retrying ({retry} / {max_retries + 1})"
-                )
-                continue
-
-            logging.info(f"Correct MD5 Checksum for {slide_id}")
-            return True
-
-        # We catch any error, but don't stop pipeline
-        except ValueError as ve:
-            logging.error(
-                f"Empty hit list when downloading WSI {slide_id}, skipping - Details: {ve}"
-            )
-
-            # Stop retrying
-            return False
-
-        except (HTTPError, ConnectionError, ConnectTimeout) as error:
-            logging.exception(
-                f"Network Exception when downloading WSI {slide_id} ({retry} / {max_retries + 1}) - Details: {error}"
-            )
-
-            # Before re attempting the download, we wait some time
-            time.sleep(30 * retry)
-
-            # TODO: Prometheus Export status = 'retrying'
-            continue
-
-        except Exception as e:
-            logging.exception(
-                f"Unexpected Exception when downloading WSI {slide_id} ({retry} / {max_retries + 1}) - Details: {e}"
-            )
-
-            # Before re attempting the download, we wait some time
-            time.sleep(30 * retry)
-
-            # TODO: Prometheus Export status = 'sleeping'
-            continue
-
-    # Max retries reached and didn't download, skip it
-    return False
 
 
 def main():
@@ -129,31 +72,67 @@ def main():
     file_handler = logging.FileHandler(file_log_path)
     logging.getLogger().addHandler(file_handler)
 
-    df = pd.read_csv(args.csv_path, index_col=0)
+    df_checkpoint = pd.read_csv(args.csv_path, index_col=0)
+    df = pd.read_csv(args.csv_path)
 
-    n_downloaded = 0
-    for idx, row in enumerate(df.iterrows()):
-        slide_id, already_downloaded = row[0], row[1].iloc[0]
-        if already_downloaded:
+    def batch_tcga_df(tcga_df, batch_size):
+        """Helper function that returns batch of the tcga dataframe"""
+        for i in range(0, len(tcga_df), batch_size):
+            yield [
+                (slide_id, already_downloaded)
+                for slide_id, already_downloaded in tcga_df.iloc[
+                    i : i + batch_size
+                ].values
+            ]
+
+    n_downloaded, total_errors = 0, 0
+    # Get batches of slide ids and reports
+    for batch in batch_tcga_df(df, batch_size=args.n_imgs):
+        # Get slide ids and reports of the batch
+        slide_ids = [elem[0] for elem in batch if not elem[1]]
+
+        # Get another batch
+        if len(slide_ids) == 0:
             continue
 
-        correct_download = attempt_download(slide_id, args.store_path, args.max_retries)
+        # Download batch of slides
+        slide_uuids, error = GDCWrapper.parallel_download(
+            slide_ids=slide_ids,
+            dir_path=os.path.join(args.store_path),
+            max_workers=args.max_workers,
+            retries=args.max_retries,
+        )
 
-        if not correct_download:
-            logging.error(f"Skipping WSI {slide_id}")
-        else:
-            df.loc[slide_id, "downloaded"] = True
-            df.to_csv(args.csv_path)
+        total_errors += error
+        n_downloaded += len(slide_uuids)
 
-            logging.info(f"Progress: {idx + 1} / {df.shape[0]}")
-            n_downloaded += 1
+        for slide_id in slide_ids:
+            df_checkpoint.loc[slide_id, "downloaded"] = True
+
+        df_checkpoint.to_csv(args.csv_path)
+
+        for slide_id, slide_uuid in zip(slide_ids, slide_uuids):
+            if slide_uuid is None:
+                continue
+
+            # Move up one directory
+            shutil.move(
+                src=os.path.join(args.store_path, slide_uuid, slide_id + ".svs"),
+                dst=os.path.join(args.store_path, slide_id + ".svs"),
+            )
+
+            # Delete uuid dir
+            shutil.rmtree(os.path.join(args.store_path, slide_uuid))
+
+        logging.info(f"Progress: {n_downloaded} / {df.shape[0]}")
+        logging.info(f"Number of errors: {total_errors}")
 
         if n_downloaded >= args.n_imgs:
             logging.info(
                 f"Number of downloaded images ({n_downloaded}) reached n_imgs (= {args.n_imgs}), stopping."
             )
             break
-
+        break
     return
 
 

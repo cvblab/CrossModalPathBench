@@ -1,11 +1,10 @@
 import numpy as np
 from typing import Tuple, Iterator, Any
 from PIL.Image import Image
-import sys
+import logging
 from pathlib import PosixPath
+import openslide
 
-sys.path.append("/MMPathReview")
-sys.path.append("/MMPathReview/CLAM")
 from CLAM.WholeSlideImage import WholeSlideImage
 from config.config import MaybeToTensor
 
@@ -19,16 +18,20 @@ class PatchExtractor:
         wsi_path: str | PosixPath,
         patch_size: int,
         img_transforms: transforms = MaybeToTensor(),
+        force_patching_at_20x: bool = False,
     ):
         """
         Constructor method for PatchExtractor
 
         :param wsi: WSI OpenSlide instance
-        :type wsi: OpenSlide
         :param patch_size: Patch size
-        :type patch_size: int
         :param img_transforms: Torchvision transforms to apply to an image (defaults to MaybeToTensor())
+        :param force_patching_at_20x: If the image's lowest magnification is 40x, downsample to 20x (True)
+
+        :type wsi: OpenSlide
+        :type patch_size: int
         :type: img_transforms: torchvision.transforms
+        :param force_patching_at_20x: bool
         """
 
         # Check args
@@ -62,6 +65,7 @@ class PatchExtractor:
             "use_padding": True,
             "contour_fn": "four_pt",
             "patch_level": 0,
+            "custom_downsample": 1,
             "patch_size": self.patch_size,
             "step_size": self.patch_size,
         }
@@ -69,6 +73,18 @@ class PatchExtractor:
         # Get seg level
         wsi = self.wsi.getOpenSlide()
         self.seg_params["seg_level"] = wsi.get_best_level_for_downsample(64)
+
+        # If we are not sure the magnification is 40x keep downsample to 1
+        try:
+            if (
+                force_patching_at_20x
+                and wsi.properties.get(int(openslide.PROPERTY_NAME_OBJECTIVE_POWER), -1)
+                == 40
+            ):
+                logging.info(f"Slide {wsi_path} is at 40x, setting downsample to 2.")
+                self.patch_params["custom_downsample"] = 2
+        except Exception:
+            return
 
         return
 

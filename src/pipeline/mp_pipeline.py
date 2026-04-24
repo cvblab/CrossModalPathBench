@@ -48,7 +48,6 @@ class MultiProcessPipeline:
         wsi_directory: str = None,
         report_dataframe: str = None,
         patch_batch_size: int = 32,
-        download_batch_size: int = 5,
         enable_observability: bool = False,
         exporter_port: int = 9090,
         **kwargs,
@@ -98,8 +97,8 @@ class MultiProcessPipeline:
         self.store_path = pipeline_store_path
         self.patch_sizes = patch_sizes
         self.patch_batch_size = patch_batch_size
+        self.force_patching_at_20x = kwargs.get("force_patching_at_20x", False)
         self.slide_batch_size = kwargs.get("slide_batch_size", 8)
-        self.download_batch_size = download_batch_size
         self.max_workers = kwargs.get("max_workers", 2)
         self.devices = devices
 
@@ -918,16 +917,15 @@ class MultiProcessPipeline:
                 self.status.set(1)
 
             # Download batch of slides
-            slide_uuids, total_errors = GDCWrapper.parallel_download(
+            slide_uuids, error = GDCWrapper.parallel_download(
                 slide_ids=slide_ids,
                 dir_path=os.path.join(self.store_path, "temp"),
-                batch_size=self.download_batch_size,
                 max_workers=self.max_workers,
                 retries=self.max_retries,
             )
 
-            if self.error_counter is not None:
-                self.error_counter.inc(total_errors)
+            if self.error_counter is not None and error:
+                self.error_counter.inc(1)
 
             if self.enable_observability:
                 self.status.set(2)
@@ -954,6 +952,7 @@ class MultiProcessPipeline:
                     extractor = PatchExtractor(
                         wsi_path=wsi_path,
                         patch_size=patch_size,
+                        force_patching_at_20x=self.force_patching_at_20x,
                     )
 
                     # e.g. 256x256
@@ -1259,6 +1258,7 @@ class MultiProcessPipeline:
                 extractor = PatchExtractor(
                     wsi_path=os.path.join(self.wsi_directory, wsi_path),
                     patch_size=patch_size,
+                    force_patching_at_20x=self.force_patching_at_20x,
                 )
 
                 # e.g. 256x256

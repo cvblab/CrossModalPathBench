@@ -8,8 +8,6 @@ import logging
 from typing import Iterable
 from pathlib import PosixPath
 import subprocess  # nosec B404
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import time
 
 from config.config import (
     GDC_FILES_ENDPOINT,
@@ -390,73 +388,77 @@ class GDCWrapper:
 
     @staticmethod
     def _download_batch(
-        slide_uuids: Iterable[str], dir_path: str | PosixPath, retries: int = 10
-    ):
+        slide_uuids: Iterable[str],
+        dir_path: str | PosixPath,
+        retries: int = 10,
+        n_connections: int = 8,
+    ) -> bool:
         """
         Function for ThreadPool that download a WSI using gdc-client
         :param slide_uuids: List of slide uuid of the WSIs
         :param dir_path: Path where the WSI is stored
         :param retries: Number of retries
+        :param n_connections: Number of parallel connections
 
         :type slide_uuids: Iterable[str]
         :type dir_path: str | PosixPath
         :type retries: int
+        :type n_connections: int
+
+        :returns: False (no errors with the download), True (there was an error)
         """
 
-        # Command for gdc-client
-        cmd = ["gdc-client", "download", "-d", dir_path, *slide_uuids, "--latest"]
-        error_count = 0
+        # Command for gdc-client, set retry amount and wait time and make gdc-client handle it
+        cmd = [
+            "gdc-client",
+            "download",
+            "-d",
+            dir_path,
+            "--retry-amount",
+            str(retries),
+            "--wait-time",
+            "30",
+            "-n",
+            str(n_connections),
+            "--no-related-files",
+            "--latest",
+            *slide_uuids,
+        ]
 
-        for attempt in range(1, retries + 1):
-            try:
-                # Keep in mind of CWE-78 if you run this code by yourself!
-                subprocess.run(cmd, check=True, shell=False)  # nosec B603
+        try:
+            # Keep in mind of CWE-78 if you run this code by yourself!
+            subprocess.run(cmd, check=True, shell=False)  # nosec B603
+            return False
 
-                # Return success status and the number of errors encountered
-                return True, error_count, len(slide_uuids)
-            except subprocess.CalledProcessError as ce:
-                error_count += 1
-                if attempt < retries:
-                    time.sleep(30 * attempt)
-                    logging.error(
-                        f"Download attempt {attempt} failed.  Waiting {30 * attempt} seconds and retrying... Error: {ce}"
-                    )
-                else:
-                    logging.error(
-                        f"Max retries reached ({attempt} / {retries + 1}) reached. Skipping"
-                    )
-                    return False, error_count, len(slide_uuids)
+        except subprocess.CalledProcessError as ce:
+            logging.error(f"GDC-Client unexpected error - {ce}")
+            return True
 
     @staticmethod
     def parallel_download(
         slide_ids: Iterable[str],
         dir_path: str | PosixPath,
-        batch_size: int = 5,
         max_workers: int = 2,
-        **kwargs,
+        retries: int = 10,
     ):
         """
         Downloads a batch of slides in parallel using gdc-client for better performance
 
         :param slide_ids: List of the slide ids to download
         :param dir_path: Path to store the WSIs
-        :param batch_size: The amount of batch downloads of slide_ids (len(slide_ids) / batch_size)
         :param max_workers: How many parallel workers independently download batches
+        :param retries: Number of retries
 
         :type slide_ids: Iterable[str]
         :type dir_path: str | PosixPath
-        :type batch_size: int
         :type max_workers: int
-        """
+        :type retries: int
 
-        def batch_list(lst, size):
-            """Helper function that yields batches of the list"""
-            for i in range(0, len(lst), size):
-                yield lst[i : i + size]
+        """
 
         # For each slide, get slide data, raises PyDantic ValueError
         slide_uuids = []
-        total_slides, total_errors = 0, 0
+        total_errors = 0
         for slide_id in slide_ids:
             try:
                 wsi_data = GDCWrapper.get_slide_data(slide_id).model_dump()["response"][
@@ -488,21 +490,15 @@ class GDCWrapper:
         # Make store directory
         os.makedirs(dir_path, exist_ok=True)
 
-        # Divide slide_uuids into batches for parallel downloading
-        uuid_batches = list(batch_list(filtered_slide_uuids, batch_size))
-
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            download_results = [
-                executor.submit(GDCWrapper._download_batch, batch, dir_path, **kwargs)
-                for batch in uuid_batches
-            ]
-
-            for result in as_completed(download_results):
-                success, error_count, n_slides = result.result()
-                total_slides += n_slides
-                total_errors += error_count
+        # Launch GDC-Client
+        error = GDCWrapper._download_batch(
+            filtered_slide_uuids,
+            dir_path=dir_path,
+            retries=retries,
+            n_connections=max_workers,
+        )
 
         logging.info(
-            f"Successfully Downloaded {total_slides}/{len(slide_uuids)} slides"
+            f"Successfully Downloaded {filtered_slide_uuids}/{len(slide_uuids)} slides"
         )
-        return slide_uuids, total_errors
+        return slide_uuids, error

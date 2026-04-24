@@ -21,3 +21,4 @@ wheels/
 notebooks/
 musk_tokenizer.spm
 prometheus.yaml
+plots/
