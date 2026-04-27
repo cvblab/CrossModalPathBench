@@ -1,4 +1,6 @@
-from config.config import WSI_LLAVA_PROMPT
+import gc
+
+from config.config import WSI_LLAVA_PROMPT, MEDGEMMA_PROMPT, MEDGEMMA_MAX_PATCHES
 from llava.conversation import conv_templates
 from llava.mm_utils import tokenizer_image_token
 from llava.constants import IMAGE_TOKEN_INDEX
@@ -83,3 +85,51 @@ def generate_wsi_llava_report(
     return wsi_llava_tokenizer.batch_decode(output_ids, skip_special_tokens=True)[
         0
     ].strip()
+
+
+@torch.no_grad
+@torch.inference_mode
+def generate_medgemma_report(medgemma, medgemma_processor, patches_list, device):
+
+    # Append patches to prompt and build inputs
+    content = [{"type": "text", "text": MEDGEMMA_PROMPT}]
+    for patch in patches_list[:MEDGEMMA_MAX_PATCHES]:
+        content.append({"type": "image", "image": patch})
+
+    messages = [{"role": "user", "content": content}]
+
+    # Process the multi-image prompt
+    # The processor will automatically handle the 896x896 normalization
+    inputs = medgemma_processor.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        continue_final_message=False,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+    ).to(device, dtype=torch.bfloat16)
+
+    # Generate
+    generated_sequence = medgemma.generate(**inputs, max_new_tokens=1024)
+
+    # Clear memory
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # Process response
+    medgemma_response = medgemma_processor.post_process_image_text_to_text(
+        generated_sequence, skip_special_tokens=True
+    )
+    decoded_inputs = medgemma_processor.post_process_image_text_to_text(
+        inputs["input_ids"], skip_special_tokens=True
+    )
+    medgemma_response = medgemma_response[0]
+    index_input_text = medgemma_response.find(decoded_inputs[0])
+
+    if 0 <= index_input_text and index_input_text <= 2:
+        # If the input text is found, we remove it
+        medgemma_response = medgemma_response[
+            index_input_text + len(decoded_inputs[0]) :
+        ]
+
+    return medgemma_response

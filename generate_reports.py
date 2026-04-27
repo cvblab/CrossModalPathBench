@@ -8,7 +8,6 @@ import logging
 from src.pipeline.generative_pipeline import GenPipeline
 
 from dotenv import load_dotenv
-from torch.cuda import is_available as cuda_is_available
 
 
 def main():
@@ -25,24 +24,21 @@ def main():
 
     # Parse .env
     try:
-        settings = GenPipelineSettings()
+        gen_settings = GenPipelineSettings().model_dump()
+        gen_settings["device"] = gen_settings["devices"][0]
         logging.info("Arguments correctly parsed")
     except Exception as e:
         logging.critical(f"Configuration error {e}")
         return
 
-    file_log_path = os.path.join(settings.pipeline_store_path, "gen_pipeline.log")
+    file_log_path = os.path.join(
+        gen_settings["pipeline_store_path"], "gen_pipeline.log"
+    )
     file_handler = logging.FileHandler(file_log_path)
     logging.getLogger().addHandler(file_handler)
 
     # Create pipeline
-    pipeline = GenPipeline(
-        # Required
-        models_to_use=settings.models_to_use,
-        store_path=settings.pipeline_store_path,
-        device=settings.devices[0] if cuda_is_available() else "cpu",
-        embeddings_folder=settings.embeddings_folder,
-    )
+    pipeline = GenPipeline(**gen_settings)
 
     # Run it
     pipeline.begin()

@@ -78,12 +78,13 @@ class PatchExtractor:
         try:
             if (
                 force_patching_at_20x
-                and wsi.properties.get(int(openslide.PROPERTY_NAME_OBJECTIVE_POWER), -1)
+                and int(wsi.properties.get(openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1))
                 == 40
             ):
                 logging.info(f"Slide {wsi_path} is at 40x, setting downsample to 2.")
                 self.patch_params["custom_downsample"] = 2
-        except Exception:
+        except Exception as e:
+            logging.error(f"Error at PatchExtractor - {e}")
             return
 
         return

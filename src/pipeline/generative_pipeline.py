@@ -7,7 +7,7 @@ import logging
 
 
 import src.models.generate as generate_utils
-
+from src.patching.patch_extractor import PatchExtractor
 import src.models.models as model_utils
 
 from config.config import GEN_MODELS, WSI_LLAVA_PROMPT
@@ -15,8 +15,10 @@ from config.config import GEN_MODELS, WSI_LLAVA_PROMPT
 
 import torch
 from torch import from_numpy as torch_from_numpy
+from torchvision.transforms import ToPILImage
 import numpy as np
 import pandas as pd
+import openslide
 
 # Clean memory
 import gc
@@ -27,7 +29,7 @@ class GenPipeline:
     def __init__(
         self,
         models_to_use: Iterable[str],
-        store_path: str,
+        pipeline_store_path: str,
         embeddings_folder: str,
         device: str,
         **kwargs,
@@ -52,8 +54,9 @@ class GenPipeline:
         :type enable_observability: bool
         """
         self.models_to_use = models_to_use
-        self.store_path = store_path
+        self.store_path = pipeline_store_path
         self.embeddings_folder = embeddings_folder
+        self.wsi_folder = kwargs.get("wsi_folder")
         self.report_dataframe_dict = {model: [] for model in self.models_to_use}
         self.report_dataframe_index_dict = {model: [] for model in self.models_to_use}
         self.device = device
@@ -75,12 +78,6 @@ class GenPipeline:
 
         # Create store path
         os.makedirs(self.store_path, exist_ok=True)
-
-        if not Path(self.embeddings_folder).is_absolute():
-            logging.warning(
-                "WARNING: embeddings_folder should be an absolute path to avoid confusion, currently it is not absolute."
-            )
-
         return
 
     @staticmethod
@@ -93,10 +90,69 @@ class GenPipeline:
             self.generate_function = generate_utils.generate_histgen_report
         elif model_name == "wsi_llava":
             self.generate_function = generate_utils.generate_wsi_llava_report
+        elif model_name == "medgemma":
+            self.generate_function = generate_utils.generate_medgemma_report
         else:
             raise NotImplementedError(
                 f"Generate function for {model_name} not yet implemented, available are {GEN_MODELS}"
             )
+
+        return
+
+    def _process_medgemma(self) -> None:
+        # Disable gradients
+        with torch.no_grad():
+            # Helper transform
+            to_pil = ToPILImage()
+
+            # Load model
+            _, _, model, tokenizer = model_utils.load_model(
+                model_name="medgemma", device=self.device
+            )
+            self.set_function_reference(model_name="medgemma")
+
+            for wsi_path in tqdm(
+                os.listdir(self.wsi_folder),
+                total=len(os.listdir(self.wsi_folder)),
+                desc="Generating reports with medgemma",
+            ):
+                pe = PatchExtractor(
+                    wsi_path=os.path.join(self.wsi_folder, wsi_path), patch_size=1024
+                )
+                # In the official example they extract patches at 10x
+                if (
+                    int(
+                        pe.wsi.getOpenSlide().properties.get(
+                            openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
+                        )
+                    )
+                    == 40
+                ):
+                    pe.patch_params["custom_downsample"] = 4
+                elif (
+                    int(
+                        pe.wsi.getOpenSlide().properties.get(
+                            openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
+                        )
+                    )
+                    == 20
+                ):
+                    pe.patch_params["custom_downsample"] = 2
+
+                # Get all patches
+                patches_list = []
+                for _, patch in pe._patch_generator():
+                    patches_list.append(to_pil(patch.squeeze(0)))
+
+                # Generate report
+                report = self.generate_function(
+                    model,
+                    tokenizer,
+                    patches_list,
+                    self.device,
+                )
+                self.report_dataframe_dict["medgemma"].append(report)
+                self.report_dataframe_index_dict["medgemma"].append(wsi_path)
 
         return
 
@@ -159,8 +215,12 @@ class GenPipeline:
         Launches the pipeline
         """
 
+        if "medgemma" in self.models_to_use:
+            self._process_medgemma()
         # Generate reports
-        self._generate_reports()
+        if self.embeddings_folder is not None:
+            self._generate_reports()
+
         logging.info("Generation finished")
 
         # Write reports

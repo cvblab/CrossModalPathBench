@@ -33,6 +33,7 @@ HISTGEN_HASH = "2553e001996b79160cda8bb93d245d63c842f9e8"
 MUSK_HASH = "de1ffed28608c197d2903f6fa42b491a3fbf0fb8"
 PRISM_HASH = "b5ef311e78a0811c71ecf618f6f7140e9ebb5fc6"
 WSI_LLAVA_HASH = "32b3c4cfe6cb98e95207314dfb658b769aa9462e"
+MEDGEMMA_HASH = "91850547d9f0b2fdd21aa7c5f4f3d1a8a52c243b"
 
 # Model dictionary
 HASH_DICT = {
@@ -47,6 +48,7 @@ HASH_DICT = {
     "gigapath_slide": GIGAPATH_HASH,
     "histgen": HISTGEN_HASH,
     "wsi_llava": WSI_LLAVA_HASH,
+    "medgemma": MEDGEMMA_HASH,
 }
 
 
@@ -59,6 +61,7 @@ MUSK_REFERENCE = "hf_hub:xiangjx/musk"  # f"hf_hub:xiangjx/musk@{MUSK_HASH}"
 PRISM_REFERENCE = "paige-ai/Prism"
 HISTGEN_REFERENCE = "david4real/HistGen"
 WSI_LLAVA_REFERENCE = "Lucas-yuc/wsi-llava-v1.5-7b-14"
+MEDGEMMA_REFERENCE = "google/medgemma-1.5-4b-it"
 
 HISTGEN_PATH = os.environ.get("HISTGEN_PATH")
 if HISTGEN_PATH is None:
@@ -79,6 +82,7 @@ MODEL_DICT = {
     "prism": PRISM_REFERENCE,
     "histgen": HISTGEN_REFERENCE,
     "wsi_llava": WSI_LLAVA_REFERENCE,
+    "medgemma": MEDGEMMA_REFERENCE,
 }
 
 MP_MODELS = [
@@ -92,7 +96,7 @@ MP_MODELS = [
     "histgen_dino",
     "wsi_llava",
 ]
-GEN_MODELS = ["histgen", "wsi_llava"]
+GEN_MODELS = ["histgen", "wsi_llava", "medgemma"]
 
 NO_IMAGE_EMBEDDING = ["histgen", "wsi_llava"]
 NO_TEXT_EMBEDDING = [
@@ -111,6 +115,7 @@ TOKENIZER_MAX_LENGTH = 1024
 
 # Default WSI_LLaVa prompt
 WSI_LLAVA_PROMPT = "Generate a comprehensive pathology report for this slide."
+MEDGEMMA_PROMPT = "Analyze these pathology patches and given an estimated gleason score, TIMM Staging, the type of organ you see, and the amount of proliferation and differentiation."
 
 
 # https://github.com/facebookresearch/dinov2/blob/main/dinov2/data/transforms.py
@@ -223,7 +228,7 @@ MEDGEMMA_TRANSFORMS = transforms.Compose(
         transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
     ]
 )
-
+MEDGEMMA_MAX_PATCHES = 125
 
 MODEL_PRIORITY = {
     "keep": 0,
@@ -438,7 +443,8 @@ class GenPipelineSettings(BaseSettings):
     models_to_use: List[str] = Field(alias="MODELS_TO_USE")
     devices: List[str] = Field(alias="DEVICES")
     pipeline_store_path: Path = Field(alias="PIPELINE_STORE_PATH")
-    embeddings_folder: Path = Field(alias="EMBEDDINGS_FOLDER")
+    embeddings_folder: Path | None = Field(default=None, alias="EMBEDDINGS_FOLDER")
+    wsi_folder: Path | None = Field(alias="WSI_FOLDER")
     wsi_llava_prompt: str | None = Field(
         default=WSI_LLAVA_PROMPT, alias="WSI_LLAVA_PROMPT"
     )
@@ -509,7 +515,9 @@ class GenPipelineSettings(BaseSettings):
 
     @field_validator("embeddings_folder")
     @classmethod
-    def ensure_embeddings_match(cls, embeddings_folder: Path) -> Path:
+    def ensure_embeddings_match(cls, embeddings_folder: Path | None) -> Path:
+        if embeddings_folder is None:
+            return embeddings_folder
 
         # Path must be absolute
         if not embeddings_folder.is_absolute():

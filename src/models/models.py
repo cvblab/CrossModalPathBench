@@ -33,6 +33,8 @@ from transformers import (
     AutoModel,
     AutoTokenizer,
     BitsAndBytesConfig,
+    AutoProcessor,
+    AutoModelForImageTextToText,
 )
 from torchvision.transforms import transforms
 
@@ -310,6 +312,25 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
 
         vision_encoder = None
         img_transforms = WSI_LLAVA_TRANSFORMS
+
+    elif model_name == "medgemma":
+        tokenizer = AutoProcessor.from_pretrained(
+            MODEL_DICT[model_name],
+            revision=HASH_DICT[model_name],
+            use_fast=True,
+            dtype=torch.bfloat16,
+            device_map="auto",
+            offload_buffers=True,
+        )
+        text_encoder = AutoModelForImageTextToText.from_pretrained(
+            MODEL_DICT[model_name],
+            revision=HASH_DICT[model_name],
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+            offload_buffers=True,
+        )
+
+        vision_encoder, img_transforms = None, None
 
     # Move to device and set to eval mode
     if vision_encoder is not None:

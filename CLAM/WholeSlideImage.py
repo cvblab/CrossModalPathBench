@@ -340,10 +340,9 @@ class WholeSlideImage(object):
         # print("DEBUG: Contour Area:", cv2.contourArea(cont))
 
         if custom_downsample > 1:
-            assert custom_downsample == 2
             target_patch_size = patch_size
-            patch_size = target_patch_size * 2
-            step_size = step_size * 2
+            patch_size = target_patch_size * custom_downsample
+            step_size = step_size * custom_downsample
             print(
                 "Custom Downsample: {}, Patching at {} x {}, But Final Patch Size is {} x {}".format(
                     custom_downsample,

@@ -846,7 +846,12 @@ class Pipeline:
                     cuda_empty_cache()
 
                 # Remove temporary WSI, the whole folder
-                shutil.rmtree(os.path.join(self.store_path, "temp", slide_uuid))
+                try:
+                    shutil.rmtree(os.path.join(self.store_path, "temp", slide_uuid))
+                except Exception as e:
+                    logging.error(
+                        f"Unexpected exception when removing temporary WSI {e}"
+                    )
                 wsi_count += 1
 
                 # If we enabled observability, export 1 more WSI processed

@@ -499,6 +499,6 @@ class GDCWrapper:
         )
 
         logging.info(
-            f"Successfully Downloaded {filtered_slide_uuids}/{len(slide_uuids)} slides"
+            f"Successfully Downloaded {len(filtered_slide_uuids)}/{len(slide_uuids)} slides"
         )
         return slide_uuids, error
