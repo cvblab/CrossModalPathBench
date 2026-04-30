@@ -4,9 +4,7 @@ from typing import List
 
 from collections.abc import Iterable
 import shutil
-import time
 import logging
-from requests.exceptions import HTTPError, ConnectionError, ConnectTimeout
 
 
 from src.data.gdc import GDCWrapper
@@ -54,7 +52,7 @@ class Pipeline:
         patch_sizes: Iterable[int],
         device: str,
         tcga_wsi_report_dataframe: str = None,
-        wsi_directory: str = None,
+        wsi_directories: Iterable[str] = None,
         report_dataframe: str = None,
         patch_batch_size: int = 32,
         enable_observability: bool = False,
@@ -62,9 +60,9 @@ class Pipeline:
         **kwargs,
     ):
         """
-        Constructor of class Embedder, a wrapper that implements generating embeddings and storing them.
+        Constructor of class Pipeline, a wrapper that implements generating embeddings and storing them.
         1.- Embeds the WSIs downloaded via API calls to GDC, and the associated report (skips if None is passed).
-        2.- Embeds WSIs stored in wsi_drectory (skips if None is passed).
+        2.- Embeds WSIs stored in wsi_directories (skips if None is passed).
         3.- Embeds reports given in report_dataframe (skips if None is passed).
 
         :param models_to_use: Iterable containing strings, which are the names of the models which we will use to extract embeddings.
@@ -73,7 +71,7 @@ class Pipeline:
         :param device: Device.
         :param tcga_wsi_report_dataframe: Path to a DataFrame containing two columns: 1.- 'slide_id' which are TCGA slide ids, 2.- 'report' the associated report of the slide.
         the columns must necessarily exist, and the rest will not be used.
-        :param wsi_directory: Directory where raw WSIs are stored.
+        :param wsi_directories: Directories where raw WSIs are stored.
         :param report_dataframe: Path to a DataFrame containing two columns: 1.- 'report_id' which is the ID of the report, the Embedder will use the ID to store the embedding, so make
         sure they are unique. 2.- 'report' The raw report text sequence. The columns must necessarily exist, and the rest will not be used.
         :param batch_size: Batch size.
@@ -84,7 +82,7 @@ class Pipeline:
         :type patch_sizes: Iterable[int]
         :type device: str
         :type tcga_wsi_report_dataframe: str
-        :type wsi_directory: str | pathlib.PosixPath
+        :type wsi_directories: Iterable[str | pathlib.PosixPath]
         :type report_dataframe: str
         :type batch_size: int
         :type enable_observability: bool
@@ -97,7 +95,7 @@ class Pipeline:
             else None
         )
 
-        self.wsi_directory = wsi_directory
+        self.wsi_directories = wsi_directories
         self.report_dataframe = (
             prepare_csv(report_dataframe) if report_dataframe is not None else None
         )
@@ -114,7 +112,6 @@ class Pipeline:
         # Arguments for GDCWrapper
         self.max_retries = kwargs.get("max_retries", 10)
 
-        # TODO: Enable TLS (certfile... etc)
         self.enable_observability = enable_observability
         if self.enable_observability:
             self.registry = CollectorRegistry()
@@ -125,9 +122,15 @@ class Pipeline:
                 registry=self.registry,
             )
 
-            self.model_wsi_counter = Counter(
-                name="model_wsi_counter",
-                documentation="The number of models that have processed all WSIs at wsi_directory",
+            self.directory_counter = Counter(
+                name="directory_counter",
+                documentation="The number of directories that have been processed so far",
+                registry=self.registry,
+            )
+
+            self.directory_wsi_counter = Counter(
+                name="directory_wsi_counter",
+                documentation="The number of total WSIs that have been processed in the directories",
                 registry=self.registry,
             )
 
@@ -145,7 +148,7 @@ class Pipeline:
 
             self.step = Gauge(
                 name="pipeline_step",
-                documentation="Pipeline step (0 - TCGA, 1 - wsi_directory, 2 - report dataframe)",
+                documentation="Pipeline step (0 - TCGA, 1 - wsi_directories, 2 - report dataframe)",
                 registry=self.registry,
             )
 
@@ -169,86 +172,15 @@ class Pipeline:
         else:
             self.registry = None
             self.tcga_counter = None
-            self.model_wsi_counter = None
+            self.directory_counter = None
+            self.directory_wsi_counter = None
             self.model_counter_report_df = None
             self.error_counter = None
             self.status = None
             self.push_gateway_url = None
             self.push_gateway_job = None
-            self.info = None
 
         return
-
-    def attempt_download(self, slide_id) -> bool:
-        """
-        Attempts to download a WSI from GDC
-
-        :param slide_id: The slide id
-        :type slide_id: str
-
-        :returns: True if the download is correct, False otherwise
-        """
-        # Attempt to download WSI in a temporary storage. Since there can be errors when downloading
-        # we have max_retries parameters
-        for retry in range(1, self.max_retries + 1):
-            # Attempt download
-            try:
-                correct_download = GDCWrapper.download_wsi(
-                    slide_id=slide_id,
-                    dir_path=os.path.join(self.store_path, "temp"),
-                    filename=slide_id,
-                    check_md5_at_end=True,
-                )
-
-                # File downloaded, but wrong MD5
-                if not correct_download:
-                    logging.error(
-                        f"Incorrect MD5 checksum of {slide_id}, retrying ({retry} / {self.max_retries + 1})"
-                    )
-                    continue
-
-                logging.info(f"Correct MD5 Checksum for {slide_id}")
-                return True
-
-            # We catch any error, but don't stop pipeline
-            except ValueError as ve:
-                logging.error(
-                    f"Empty hit list when downloading WSI {slide_id}, skipping - Details: {ve}"
-                )
-
-                # Stop retrying
-                return False
-
-            except (HTTPError, ConnectionError, ConnectTimeout) as error:
-                logging.exception(
-                    f"Network Exception when downloading WSI {slide_id} ({retry} / {self.max_retries + 1}) - Details: {error}"
-                )
-
-                # If observability is on, increment error counter
-                if self.error_counter is not None:
-                    self.error_counter.inc(1)
-
-                # Before re attempting the download, we wait some time
-                time.sleep(30 * retry)
-                continue
-
-            except Exception as e:
-                logging.exception(
-                    f"Unexpected Exception when downloading WSI {slide_id} ({retry} / {self.max_retries + 1}) - Details: {e}"
-                )
-
-                # If observability is on, increment error counter
-                if self.error_counter is not None:
-                    self.error_counter.inc(1)
-
-                # Before re attempting the download, we wait some time
-                time.sleep(30 * retry)
-
-                # TODO: Prometheus Export status = 'sleeping'
-                continue
-
-        # Max retries reached and didn't download, skip it
-        return False
 
     def _create_store_paths(self) -> None:
         """
@@ -864,17 +796,17 @@ class Pipeline:
                 )
         return
 
-    def _process_wsi_directory(self):
+    @torch.no_grad
+    def _process_wsi_directories(self):
         """
-        Processes the wsi_directory
+        Processes the wsi_directories
         """
-        with torch.no_grad():
-            for model_index, model_name in enumerate(
-                tqdm(
-                    self.models_to_use,
-                    desc="Iterating over models...",
-                    total=len(self.models_to_use),
-                )
+
+        for directory in self.wsi_directories:
+            for model_name in tqdm(
+                self.models_to_use,
+                desc=f"Extracting embeddings from {directory}",
+                total=len(self.models_to_use),
             ):
                 # Load model
                 vision_encoder, img_transforms, _, _ = model_utils.load_model(
@@ -887,15 +819,16 @@ class Pipeline:
 
                 for idx, wsi_path in enumerate(
                     tqdm(
-                        os.listdir(self.wsi_directory),
-                        desc="Extracting embeddings from WSI directory...",
+                        os.listdir(directory),
+                        desc=f"Extracting embeddings from {directory}",
+                        total=len(os.listdir(directory)),
                     )
                 ):
                     # Generate patches and embed
                     for patch_size in self.patch_sizes:
                         coords_list, patch_embedding_list = [], []
                         extractor = PatchExtractor(
-                            wsi_path=os.path.join(self.wsi_directory, wsi_path),
+                            wsi_path=os.path.join(directory, wsi_path),
                             patch_size=patch_size,
                             img_transforms=img_transforms,
                             force_patching_at_20x=self.force_patching_at_20x,
@@ -986,7 +919,7 @@ class Pipeline:
 
                     # Also, log info
                     logging.info(
-                        f"WSI {wsi_path} processed for model {model_name}: ({idx + 1} / {len(os.listdir(self.wsi_directory))})"
+                        f"WSI {wsi_path} processed for model {model_name}: ({idx + 1} / {len(os.listdir(directory))})"
                     )
 
                     # If the file was repaired, it was stored here, we remove it
@@ -1001,11 +934,15 @@ class Pipeline:
                 cuda_empty_cache()
 
                 # If we enabled observability, export 1 more WSI processed
-                if self.model_wsi_counter is not None:
-                    self.model_wsi_counter.inc(1)
+                if self.directory_wsi_counter is not None:
+                    self.directory_wsi_counter.inc(1)
+
+            # If we enabled observability, export 1 more directory processed
+            if self.directory_counter is not None:
+                self.directory_counter.inc(1)
 
         # Add slides to metadata
-        self.metadata_index.extend(os.listdir(self.wsi_directory))
+        self.metadata_index.extend(os.listdir(directory))
 
         return
 
@@ -1112,12 +1049,12 @@ class Pipeline:
 
             self._process_tcga()
 
-        if self.wsi_directory is not None:
+        if self.wsi_directories is not None:
             if self.enable_observability:
                 self.step.set(1)
                 self.status.set(2)
 
-            self._process_wsi_directory()
+            self._process_wsi_directories()
 
         if self.report_dataframe is not None:
             if self.enable_observability:

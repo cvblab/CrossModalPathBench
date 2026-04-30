@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import List
+from typing import List, Any, Optional
 import logging
 import re
 import os
@@ -251,31 +251,41 @@ class PipelineSettings(BaseSettings):
     models_to_use: List[str] = Field(alias="MODELS_TO_USE")
     devices: List[str] = Field(alias="DEVICES")
     pipeline_store_path: Path = Field(alias="PIPELINE_STORE_PATH")
-    patch_sizes: List[int] | None = Field(default=[256, 512, 1024], alias="PATCH_SIZES")
-    tcga_wsi_report_dataframe: Path | None = Field(
+    patch_sizes: Optional[List[int]] = Field(
+        default=[256, 512, 1024], alias="PATCH_SIZES"
+    )
+    tcga_wsi_report_dataframe: Optional[Path] = Field(
         default=None, alias="TCGA_DATAFRAME_PATH"
     )
-    slide_batch_size: int | None = Field(
+    slide_batch_size: Optional[int] = Field(
         default=8, alias="SLIDE_BATCH_SIZE"
     )  # How many slides in total to download in each batch
-    max_workers: int | None = Field(
+    max_workers: Optional[int] = Field(
         default=2, alias="MAX_WORKERS"
     )  # How many connections to download a WSI
 
-    wsi_directory: Path | None = Field(default=None, alias="WSI_DIRECTORY_PATH")
-    report_dataframe: Path | None = Field(default=None, alias="REPORT_DATAFRAME_PATH")
-    enable_observability: bool = Field(default=False, alias="ENABLE_OBSERVABILITY")
-    exporter_port: int | None = Field(default=9090, alias="EXPORTER_PORT")
-    bind_address: str | None = Field(default="0.0.0.0", alias="BIND_ADDRESS")  # nosec
-    push_gateway_url: str | None = Field(default=None, alias="PUSH_GATEWAY_URL")
+    wsi_directories: Optional[List[str]] = Field(
+        default=None, alias="WSI_DIRECTORIES_PATHS"
+    )
+    report_dataframe: Optional[Path] = Field(
+        default=None, alias="REPORT_DATAFRAME_PATH"
+    )
+    enable_observability: Optional[bool] = Field(
+        default=False, alias="ENABLE_OBSERVABILITY"
+    )
+    exporter_port: Optional[int] = Field(default=9090, alias="EXPORTER_PORT")
+    bind_address: Optional[str] = Field(default="0.0.0.0", alias="BIND_ADDRESS")  # nosec
+    push_gateway_url: Optional[str] = Field(default=None, alias="PUSH_GATEWAY_URL")
 
-    push_gateway_job: str | None = Field(default=None, alias="PUSH_GATEWAY_JOB")
+    push_gateway_job: Optional[str] = Field(default=None, alias="PUSH_GATEWAY_JOB")
 
-    patch_batch_size: int | None = Field(default=32, alias="PATCH_BATCH_SIZE")
-    force_patching_at_20x: bool = Field(default=False, alias="FORCE_PATCHING_AT_20X")
+    patch_batch_size: Optional[int] = Field(default=32, alias="PATCH_BATCH_SIZE")
+    force_patching_at_20x: Optional[bool] = Field(
+        default=False, alias="FORCE_PATCHING_AT_20X"
+    )
 
     # Arguments for GDCWrapper
-    max_retries: int | None = Field(default=5, alias="MAX_RETRIES")
+    max_retries: Optional[int] = Field(default=10, alias="MAX_RETRIES")
 
     model_config = SettingsConfigDict(
         env_file=ROOT_DIR / ".env",
@@ -369,14 +379,29 @@ class PipelineSettings(BaseSettings):
         dir.mkdir(parents=True, exist_ok=True)
         return dir
 
-    @field_validator("wsi_directory")
+    @field_validator("wsi_directories")
     @classmethod
-    def check_wsi_directory(cls, wsi_directory: Path) -> Path | None:
+    def check_wsi_directories(cls, wsi_directories: Any) -> List[str] | None:
 
-        # Create wsi_directory_path if not exists
-        if wsi_directory is not None:
-            wsi_directory.mkdir(parents=True, exist_ok=True)
-        return wsi_directory
+        for directory in wsi_directories:
+            if not os.path.isabs(directory):
+                raise ValueError(f"Error, {directory} is not absolute path")
+
+            # Create directory if not exists
+            os.makedirs(directory, exist_ok=True)
+
+        # Check if all the names of the files in the directories are unique
+        all_files = [
+            path.split("/")[-1]
+            for directory in wsi_directories
+            for path in os.listdir(directory)
+        ]
+        if len(set(all_files)) != len(all_files):
+            raise ValueError(
+                f"Error, some files have the same name, this will lead to overwriting errors, make sure the names of the files  at {wsi_directories} are unique"
+            )
+
+        return wsi_directories
 
 
 class MultiProcPipelineSettings(PipelineSettings):
@@ -515,7 +540,7 @@ class GenPipelineSettings(BaseSettings):
 
     @field_validator("embeddings_folder")
     @classmethod
-    def ensure_embeddings_match(cls, embeddings_folder: Path | None) -> Path:
+    def ensure_embeddings_match(cls, embeddings_folder: Path | None) -> Path | None:
         if embeddings_folder is None:
             return embeddings_folder
 

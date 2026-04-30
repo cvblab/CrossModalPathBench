@@ -458,7 +458,6 @@ class GDCWrapper:
 
         # For each slide, get slide data, raises PyDantic ValueError
         slide_uuids = []
-        total_errors = 0
         for slide_id in slide_ids:
             try:
                 wsi_data = GDCWrapper.get_slide_data(slide_id).model_dump()["response"][
@@ -471,13 +470,11 @@ class GDCWrapper:
                     f"Empty hit list when downloading WSI {slide_id}, skipping - Details: {ve}"
                 )
                 slide_uuids.append(None)
-                total_errors += 1
             except Exception as e:  # Unexpected exception
                 logging.exception(
                     f"Unexpected Exception when getting WSI data {slide_id} - Details: {e}"
                 )
                 slide_uuids.append(None)
-                total_errors += 1
 
         # Filter UUIDs that do not exist or raised an error
         filtered_slide_uuids = [elem for elem in slide_uuids if elem is not None]
