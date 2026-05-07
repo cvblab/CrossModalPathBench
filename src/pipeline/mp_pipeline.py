@@ -22,8 +22,6 @@ import torch.multiprocessing as torch_mp
 
 import numpy as np
 
-# Clean memory
-
 from prometheus_client import (
     start_http_server,
     Counter,
@@ -65,7 +63,7 @@ class MultiProcessPipeline:
         :param report_dataframe: Path to a DataFrame containing two columns: 1.- 'report_id' which is the ID of the report, the Embedder will use the ID to store the embedding, so make
         sure they are unique. 2.- 'report' The raw report text sequence. The columns must necessarily exist, and the rest will not be used.
         :param batch_size: Batch size.
-        :param enable_observability: Whether enable observability tools (Grafana).
+        :param enable_observability: Whether enable observability tools (Prometheus).
 
         :type models_to_use: Iterable[str]
         :type store_path: str | pathlib.PosixPath
@@ -854,8 +852,13 @@ class MultiProcessPipeline:
                             sender_queue.put((patch,), block=True)
 
                     # Transform the coords to tensor to make torch multiprocessing serialize tensor
-                    coords_list = np.concatenate(coords_list, axis=0)
-                    coords = torch_from_numpy(coords_list)
+                    # sometimes we have observed that no patches are generated with CLAM and concatenate throws an error
+                    try:
+                        coords_list = np.concatenate(coords_list, axis=0)
+                        coords = torch_from_numpy(coords_list)
+                    except Exception as e:
+                        logging.error(f"Error when building coords. Skipping: {e}")
+                        continue
 
                     # There are no more patches left, send whatever each model needs
                     for key, sender_queue in self.sender_queues_dict.items():
@@ -1157,6 +1160,18 @@ class MultiProcessPipeline:
                     # e.g. 256x256
                     patch_str = str(patch_size) + "x" + str(patch_size)
 
+                    # Check if file already exists to avoid overwriting
+                    if os.path.exists(
+                        os.path.join(
+                            self.store_path,
+                            "coords",
+                            "512x512",
+                            ".".join(wsi_path.split(".")[:-1]) + ".npy",
+                        )
+                    ):
+                        logging.info(f"{wsi_path} exists at {directory}, SKIPPING")
+                        continue
+
                     # Get patches, and send
                     for coords, patch in extractor.batch_generate_patches(
                         batch_size=self.patch_batch_size
@@ -1168,8 +1183,13 @@ class MultiProcessPipeline:
                             sender_queue.put((patch,), block=True)
 
                     # Transform the coords to tensor to make torch multiprocessing serialize tensor
-                    coords_list = np.concatenate(coords_list, axis=0)
-                    coords = torch_from_numpy(coords_list)
+                    # sometimes we have observed that no patches are generated with CLAM and concatenate throws an error
+                    try:
+                        coords_list = np.concatenate(coords_list, axis=0)
+                        coords = torch_from_numpy(coords_list)
+                    except Exception as e:
+                        logging.error(f"Error when building coords. Skipping: {e}")
+                        continue
 
                     # There are no more patches left, send whatever each model needs
                     for key, sender_queue in self.sender_queues_dict.items():
@@ -1190,8 +1210,6 @@ class MultiProcessPipeline:
                         elif key == "histgen_dino":
                             sender_queue.put(("save"), block=True)
 
-                    # Store coordinates
-                    coords_list = np.concatenate(coords_list, axis=0)
                     np.save(
                         file=os.path.join(
                             self.store_path,
@@ -1472,8 +1490,6 @@ class MultiProcessPipeline:
 
         return
 
-    # TODO: change folders in pipeline, test it
-    # ["keep", "conch_titan", "virchow_prism", "gigapath_patch_gigapath_slide", "musk"]
     def begin(self):
         """
         Launches the pipeline

@@ -383,6 +383,9 @@ class PipelineSettings(BaseSettings):
     @classmethod
     def check_wsi_directories(cls, wsi_directories: Any) -> List[str] | None:
 
+        if wsi_directories is None:
+            return wsi_directories
+
         for directory in wsi_directories:
             if not os.path.isabs(directory):
                 raise ValueError(f"Error, {directory} is not absolute path")
@@ -463,29 +466,21 @@ class MultiProcPipelineSettings(PipelineSettings):
         return devices
 
 
-class GenPipelineSettings(BaseSettings):
+class GenPipelineSettings(PipelineSettings):
     token: str = Field(alias="HUGGINGFACE_TOKEN")
     models_to_use: List[str] = Field(alias="MODELS_TO_USE")
     devices: List[str] = Field(alias="DEVICES")
     pipeline_store_path: Path = Field(alias="PIPELINE_STORE_PATH")
     embeddings_folder: Path | None = Field(default=None, alias="EMBEDDINGS_FOLDER")
-    wsi_folder: Path | None = Field(alias="WSI_FOLDER")
     wsi_llava_prompt: str | None = Field(
         default=WSI_LLAVA_PROMPT, alias="WSI_LLAVA_PROMPT"
     )
     wsi_llava_max_new_tokens: int | None = Field(
-        default=512, alias="WSI_LLAVA_MAX_NEW_TOKENS"
+        default=1024, alias="WSI_LLAVA_MAX_NEW_TOKENS"
     )
     wsi_llava_temperature: float | None = Field(
         default=0.1, alias="WSI_LLAVA_TEMPERATURE"
     )
-
-    @field_validator("token")
-    @classmethod
-    # Login with the provided token
-    def login_with_token(cls, token: str) -> None:
-        hf_login(token)
-        return
 
     @field_validator("models_to_use")
     @classmethod

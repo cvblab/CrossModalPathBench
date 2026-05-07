@@ -742,8 +742,13 @@ class Pipeline:
                             patch_embedding_list.append(patch_embedding)
 
                         # Store coordinates, patch embeddings and report embeddings
-                        # First, create np arrays by stacking the lists
-                        coords_list = np.concatenate(coords_list, axis=0)
+                        # First, create np arrays by stacking the lists, sometimes we have observed that no patches are generated with CLAM
+                        try:
+                            coords_list = np.concatenate(coords_list, axis=0)
+                        except Exception as e:
+                            logging.error(f"Error when building coords. Skipping: {e}")
+                            continue
+
                         patch_embedding_list = np.concatenate(
                             patch_embedding_list, axis=0
                         )
@@ -836,6 +841,19 @@ class Pipeline:
 
                         # e.g. 256x256
                         patch_str = str(patch_size) + "x" + str(patch_size)
+
+                        # Check if file already exists to avoid overwriting
+                        if os.path.exists(
+                            os.path.join(
+                                self.store_path,
+                                "coords",
+                                "512x512",
+                                ".".join(wsi_path.split(".")[:-1]) + ".npy",
+                            )
+                        ):
+                            logging.info(f"{wsi_path} exists at {directory}, SKIPPING")
+                            continue
+
                         logging.info(
                             f"Index: {idx + 1}, current model {model_name}, patch_size {patch_str}"
                         )

@@ -1,4 +1,4 @@
-import gc
+from typing import Iterable, Any
 
 from config.config import WSI_LLAVA_PROMPT, MEDGEMMA_PROMPT, MEDGEMMA_MAX_PATCHES
 from llava.conversation import conv_templates
@@ -7,6 +7,7 @@ from llava.constants import IMAGE_TOKEN_INDEX
 
 import torch
 import torch.nn.functional as F
+import PIL
 
 
 @torch.no_grad
@@ -16,7 +17,7 @@ def generate_histgen_report(
 ) -> str:
     """
     Generates and returns a report from HistGen
-    :param histgen: The model HistGen (in eval model)
+    :param histgen: The model HistGen (in eval mode)
     :param histgen_tokenizer: The tokenizer of HistGen
     :param image_embeddings: Image embeddings, a tensor of shape [num_patches, 1024] extracted via HistGen's DINOv2
     :param device: Device
@@ -39,9 +40,15 @@ def generate_wsi_llava_report(
     image_embeddings: torch.Tensor,
     device: str,
     **kwargs,
-):
+) -> str:
     """
+    Generates a report using WSI-LLaVa
+
     :param image_embeddings: Embeddings extracted with gigapath slide encoder. Shape [576, 768].
+    :param device: Device
+
+    :type image_embeddings: torch.Tensor
+    :type device: str
     """
 
     # Get kwargs
@@ -89,8 +96,23 @@ def generate_wsi_llava_report(
 
 @torch.no_grad
 @torch.inference_mode
-def generate_medgemma_report(medgemma, medgemma_processor, patches_list, device):
+def generate_medgemma_report(
+    medgemma: Any,
+    medgemma_processor: Any,
+    patches_list: Iterable[PIL.Image],
+    device: str,
+) -> str:
+    """
+    Generates a report using medgemma. Code modified from the official repo
 
+    :param medgemma: The model medgemma
+    :param medgemma_processor: Medgemma processor
+    :param patches_list: List of PIL Image which are the patches extracted at 10x (only the first 125 will be used)
+    :param device: Device
+
+    :type patches_list: Iterable[PIL.Image]
+    :type device: str
+    """
     # Append patches to prompt and build inputs
     content = [{"type": "text", "text": MEDGEMMA_PROMPT}]
     for patch in patches_list[:MEDGEMMA_MAX_PATCHES]:
@@ -111,10 +133,6 @@ def generate_medgemma_report(medgemma, medgemma_processor, patches_list, device)
 
     # Generate
     generated_sequence = medgemma.generate(**inputs, max_new_tokens=1024)
-
-    # Clear memory
-    gc.collect()
-    torch.cuda.empty_cache()
 
     # Process response
     medgemma_response = medgemma_processor.post_process_image_text_to_text(

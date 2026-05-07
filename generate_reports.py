@@ -7,13 +7,8 @@ import logging
 
 from src.pipeline.generative_pipeline import GenPipeline
 
-from dotenv import load_dotenv
-
 
 def main():
-
-    # Default values
-    load_dotenv()
 
     # Setup logging
     logging.basicConfig(

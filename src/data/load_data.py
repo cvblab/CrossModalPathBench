@@ -60,8 +60,11 @@ def prepare_csv(csv_path: str | PosixPath) -> pd.DataFrame:
     """
     df = pd.read_csv(csv_path)
     df.drop_duplicates(inplace=True)
-    df["report"] = df["report"].apply(
-        lambda x: x if isinstance(x, str) else MISSING_REPORT_VALUE
-    )
+    try:
+        df["report"] = df["report"].apply(
+            lambda x: x if isinstance(x, str) else MISSING_REPORT_VALUE
+        )
+    except KeyError:
+        return df
 
     return df

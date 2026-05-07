@@ -1,14 +1,16 @@
 import os
+import shutil
 from tqdm_loggable.auto import tqdm
-from pathlib import Path
+from typing import Optional
 
 from collections.abc import Iterable
 import logging
 
-
+from src.data.gdc import GDCWrapper
 import src.models.generate as generate_utils
 from src.patching.patch_extractor import PatchExtractor
 import src.models.models as model_utils
+from src.data.load_data import prepare_csv
 
 from config.config import GEN_MODELS, WSI_LLAVA_PROMPT
 
@@ -24,60 +26,145 @@ import openslide
 import gc
 from torch.cuda import empty_cache as cuda_empty_cache
 
+from prometheus_client import (
+    start_http_server,
+    Counter,
+    CollectorRegistry,
+    ProcessCollector,
+    Gauge,
+)
+
 
 class GenPipeline:
     def __init__(
         self,
         models_to_use: Iterable[str],
         pipeline_store_path: str,
-        embeddings_folder: str,
         device: str,
+        embeddings_folder: Optional[str],
+        tcga_wsi_report_dataframe: Optional[str],
+        wsi_directories: Optional[Iterable[str]],
+        enable_observability: Optional[bool],
         **kwargs,
     ):
         """
         Constructor of class GenPipeline, which implements automatic generation of reports with certain models. It creates a DataFrame containing the reports.
 
-        Kwargs:
-        - wsi_llava_prompt: Prompt for WSI-LLaVa
-        - wsi_llava_max_new_tokens: Maximum new tokens for WSI-LLaVa to generate (default 512)
-        - wsi_llava_temperature: Temperature for WSI-LLaVa (default 0.1)
-
         :param models_to_use: Iterable containing strings, which are the names of the models which we will use to generate report.
-        :param store_path: Path to store the dataframe containing report
+        :param pipeline_store_path: Path to store the dataframe containing report
         :param embeddings_folder: Path where the pre-extracted embeddings are stored, this is assumed to be a folder which consists of subfolders with embeddings for each models
         (e.g embeddings_folder/wsi_llava/... is the path where the embeddings for WSI-LLaVa are stored. embeddings_folder/histgen/... for HistGen and so on).
+        :param tcga_wsi_report_dataframe: Path to a DataFrame containing two columns: 1.- 'slide_id' which are TCGA slide ids, 2.- 'report' the associated report of the slide.
+        the columns must necessarily exist, and the rest will not be used.
+        :param wsi_directories: List of directories where raw WSIs are stored.
+        :param enable_observability: Whether enable observability tools (Prometheus).
         :param device: Device.
 
         :type models_to_use: Iterable[str]
         :type store_path: str | pathlib.PosixPath
         :type device: str
+        :type embeddings_folder: str
+        :type tcga_wsi_report_dataframe: str
+        :type wsi_directories: Iterable[str | pathlib.PosixPath]
         :type enable_observability: bool
         """
         self.models_to_use = models_to_use
         self.store_path = pipeline_store_path
         self.embeddings_folder = embeddings_folder
-        self.wsi_folder = kwargs.get("wsi_folder")
+        self.wsi_directories = wsi_directories
         self.report_dataframe_dict = {model: [] for model in self.models_to_use}
         self.report_dataframe_index_dict = {model: [] for model in self.models_to_use}
         self.device = device
+
+        self.tcga_wsi_report_dataframe = (
+            prepare_csv(tcga_wsi_report_dataframe)
+            if tcga_wsi_report_dataframe is not None
+            else None
+        )
+        self.slide_batch_size = kwargs.get("slide_batch_size", 8)
+        self.max_workers = kwargs.get("max_workers", 2)
+        self.max_retries = kwargs.get("max_retries", 10)
 
         self.model_kwargs = {
             "histgen": {},
             # WSI_LLaVa kwargs
             "wsi_llava": {
                 "prompt_text": kwargs.get("wsi_llava_prompt", WSI_LLAVA_PROMPT),
-                "max_new_tokens": kwargs.get("wsi_llava_max_new_tokens", 512),
+                "max_new_tokens": kwargs.get("wsi_llava_max_new_tokens", 1024),
                 "temperature": kwargs.get("wsi_llava_temperature", 0.1),
             },
         }
 
-        if not Path(self.store_path).is_absolute():
-            logging.warning(
-                "WARNING: store_path should be an absolute path to avoid confusion, currently it is not absolute."
+        self.enable_observability = enable_observability
+        if self.enable_observability:
+            self.registry = CollectorRegistry()
+
+            self.medgemma_tcga_counter = Gauge(
+                name="tcga_counter",
+                documentation="The number of TCGA WSI processed so far",
+                registry=self.registry,
             )
+
+            self.directory_counter = Counter(
+                name="directory_counter",
+                documentation="The number of directories that have been processed so far",
+                registry=self.registry,
+            )
+
+            self.directory_wsi_counter = Counter(
+                name="directory_wsi_counter",
+                documentation="The number of total WSIs that have been processed in the directories",
+                registry=self.registry,
+            )
+
+            self.report_df = Counter(
+                name="report_df_counter",
+                documentation="The number of processed isolated reports",
+                registry=self.registry,
+            )
+
+            self.error_counter = Counter(
+                name="error_counter",
+                documentation="The number of errors so far",
+                registry=self.registry,
+            )
+
+            self.step = Gauge(
+                name="pipeline_step",
+                documentation="Pipeline step (0 - TCGA, 1 - wsi_directory, 2 - report dataframe)",
+                registry=self.registry,
+            )
+
+            self.status = Gauge(
+                name="pipeline_status",
+                documentation="Pipeline status (0 - Building, 1 - Download, 2 - Processing, 3 - Finished)",
+                registry=self.registry,
+            )
+
+            self.push_gateway_url = kwargs.get("push_gateway_url")
+            self.push_gateway_job = kwargs.get("push_gateway_job")
+            start_http_server(
+                port=kwargs.get("exporter_port"),
+                addr=kwargs.get("bind_address"),
+                registry=self.registry,
+            )
+            logging.info(f"Metrics server started on {kwargs.get('exporter_port')}")
+            ProcessCollector(registry=self.registry)
+            self.status.set(0)
+
+        else:
+            self.registry = None
+            self.medgemma_tcga_counter = None
+            self.medgemma_directory_counter = None
+            self.medgemma_directory_wsi_counter = None
+            self.reports_generated = None
+            self.status = None
+            self.push_gateway_url = None
+            self.push_gateway_job = None
 
         # Create store path
         os.makedirs(self.store_path, exist_ok=True)
+        os.makedirs(os.path.join(self.store_path, "temp"), exist_ok=True)
         return
 
     @staticmethod
@@ -99,26 +186,67 @@ class GenPipeline:
 
         return
 
-    def _process_medgemma(self) -> None:
-        # Disable gradients
-        with torch.no_grad():
-            # Helper transform
-            to_pil = ToPILImage()
+    def _process_medgemma_from_tcga(self) -> None:
+        """
+        Generates reports from MedGemma downloading images from TCGA
+        """
 
-            # Load model
-            _, _, model, tokenizer = model_utils.load_model(
-                model_name="medgemma", device=self.device
+        def batch_tcga_df(tcga_df, batch_size):
+            """Helper function that returns batch of the tcga dataframe"""
+            for i in range(0, len(tcga_df), batch_size):
+                yield [slide_id for slide_id in tcga_df.iloc[i : i + batch_size].values]
+
+        # Helper transform
+        to_pil = ToPILImage()
+
+        # Load model
+        _, _, model, tokenizer = model_utils.load_model(
+            model_name="medgemma", device=self.device
+        )
+
+        wsi_count = 0
+        # Get batches of slide ids and reports
+        for slide_ids in batch_tcga_df(
+            self.tcga_wsi_report_dataframe, batch_size=self.slide_batch_size
+        ):
+            # Attempt download
+            if self.enable_observability:
+                self.status.set(1)
+
+            # Download batch of slides
+            slide_uuids, error = GDCWrapper.parallel_download(
+                slide_ids=slide_ids,
+                dir_path=os.path.join(self.store_path, "temp"),
+                max_workers=self.max_workers,
+                retries=self.max_retries,
             )
-            self.set_function_reference(model_name="medgemma")
 
-            for wsi_path in tqdm(
-                os.listdir(self.wsi_folder),
-                total=len(os.listdir(self.wsi_folder)),
-                desc="Generating reports with medgemma",
-            ):
-                pe = PatchExtractor(
-                    wsi_path=os.path.join(self.wsi_folder, wsi_path), patch_size=1024
+            if self.error_counter is not None and error:
+                self.error_counter.inc(1)
+
+            if self.enable_observability:
+                self.status.set(2)
+
+            # GDC-Client makes a directory with the name of the uuid and stores the .svs inside
+            for slide_id, slide_uuid in zip(slide_ids, slide_uuids):
+                # Some slide uuids might be None (no file available)
+                if slide_uuid is None:
+                    wsi_count += 1
+                    logging.info(
+                        f"Skipping {slide_id} - file unavailable ({wsi_count} / {len(self.tcga_wsi_report_dataframe)})"
+                    )
+                    continue
+
+                wsi_path = os.path.join(
+                    self.store_path, "temp", slide_uuid, slide_id + ".svs"
                 )
+
+                if not os.path.exists(wsi_path):
+                    logging.error(f"Unexpected path {wsi_path}, skipping")
+                    continue
+
+                # Extract patches
+                pe = PatchExtractor(wsi_path=wsi_path, patch_size=1024)
                 # In the official example they extract patches at 10x
                 if (
                     int(
@@ -151,9 +279,103 @@ class GenPipeline:
                     patches_list,
                     self.device,
                 )
-                self.report_dataframe_dict["medgemma"].append(report)
-                self.report_dataframe_index_dict["medgemma"].append(wsi_path)
 
+                # Clear memory
+                gc.collect()
+                torch.cuda.empty_cache()
+
+        self.report_dataframe_dict["medgemma"].append(report)
+        self.report_dataframe_index_dict["medgemma"].append(wsi_path)
+        wsi_count += 1
+
+        # Log one report done
+        logging.info(
+            f"WSI {slide_id} processed: ({wsi_count} / {len(self.tcga_wsi_report_dataframe)})"
+        )
+
+        # Remove temporary WSI, the whole folder
+        try:
+            shutil.rmtree(os.path.join(self.store_path, "temp", slide_uuid))
+        except Exception as e:
+            logging.error(f"Unexpected exception when removing temporary WSI {e}")
+
+        if self.enable_observability:
+            self.medgemma_tcga_counter.set(wsi_count)
+
+        return
+
+    # Medgemma is a special case
+    def _process_medgemma_from_wsi_directory(self) -> None:
+        # Disable gradients
+        with torch.no_grad():
+            # Helper transform
+            to_pil = ToPILImage()
+
+            # Load model
+            _, _, model, tokenizer = model_utils.load_model(
+                model_name="medgemma", device=self.device
+            )
+            self.set_function_reference(model_name="medgemma")
+
+            for directory in self.wsi_directories:
+                for wsi_path in tqdm(
+                    os.listdir(directory),
+                    total=len(os.listdir(directory)),
+                    desc="Generating reports with medgemma",
+                ):
+                    pe = PatchExtractor(
+                        wsi_path=os.path.join(directory, wsi_path), patch_size=1024
+                    )
+                    # In the official example they extract patches at 10x
+                    if (
+                        int(
+                            pe.wsi.getOpenSlide().properties.get(
+                                openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
+                            )
+                        )
+                        == 40
+                    ):
+                        pe.patch_params["custom_downsample"] = 4
+                    elif (
+                        int(
+                            pe.wsi.getOpenSlide().properties.get(
+                                openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
+                            )
+                        )
+                        == 20
+                    ):
+                        pe.patch_params["custom_downsample"] = 2
+
+                    # Get all patches
+                    patches_list = []
+                    for _, patch in pe._patch_generator():
+                        patches_list.append(to_pil(patch.squeeze(0)))
+
+                    # Generate report
+                    report = self.generate_function(
+                        model,
+                        tokenizer,
+                        patches_list,
+                        self.device,
+                    )
+
+                    # Clear memory
+                    gc.collect()
+                    torch.cuda.empty_cache()
+
+                    self.report_dataframe_dict["medgemma"].append(report)
+                    self.report_dataframe_index_dict["medgemma"].append(wsi_path)
+
+                    # Log one report done
+                    logging.info(
+                        f"DONE - NAME: {wsi_path}, model medgemma, patch_size 1024x1024"
+                    )
+
+                    if self.enable_observability:
+                        self.medgemma_directory_wsi_counter.inc(1)
+
+                if self.enable_observability:
+                    self.medgemma_directory_counter.inc(1)
         return
 
     def _generate_reports(self) -> None:
@@ -201,7 +423,10 @@ class GenPipeline:
                     self.report_dataframe_dict[folder].append(report)
                     self.report_dataframe_index_dict[folder].append(
                         embedding_path.split("/")[-1]
-                    )  # ?
+                    )
+
+                    if self.enable_observability:
+                        self.reports_generated.inc(1)
 
                 # Free memory
                 del model, tokenizer
@@ -216,9 +441,20 @@ class GenPipeline:
         """
 
         if "medgemma" in self.models_to_use:
-            self._process_medgemma()
+            if self.tcga_wsi_report_dataframe is not None:
+                self._process_medgemma_from_tcga()
+
+            if self.wsi_directories is not None:
+                if self.enable_observability:
+                    self.status.set(2)
+
+                self._process_medgemma_from_wsi_directory()
+
         # Generate reports
         if self.embeddings_folder is not None:
+            if self.enable_observability:
+                self.status.set(2)
+
             self._generate_reports()
 
         logging.info("Generation finished")
