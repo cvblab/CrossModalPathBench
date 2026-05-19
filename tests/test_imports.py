@@ -25,6 +25,7 @@ import pytest
         "pandas",
         "openslide",
         "cv2",
+        "nltk",
         "sentencepiece",
         "fairscale",
         "timm",

@@ -28,7 +28,6 @@ RUN apt install libvips libvips-tools libvips-dev libopenslide-dev -y
 
 # Install project dependencies
 RUN uv sync --frozen --no-install-project
-RUN uv add faiss-cpu==1.13.2
 
 # Include system site packages to allow uv to detect PyTorch installed as system packages (is already in the image)
 RUN sed -i 's/include-system-site-packages = false/include-system-site-packages = true/' .venv/pyvenv.cfg
@@ -36,10 +35,11 @@ RUN sed -i 's/include-system-site-packages = false/include-system-site-packages 
 # Copy code
 COPY . .
 
-# Monkey patch gigapath and musk
+# Monkey patch
 RUN cp ./monkey_patch/slide_encoder.py .venv/lib/python3.12/site-packages/gigapath/slide_encoder.py
 RUN cp ./monkey_patch/LongNet.py .venv/lib/python3.12/site-packages/gigapath/torchscale/model/LongNet.py
 RUN cp ./monkey_patch/utils.py .venv/lib/python3.12/site-packages/musk/utils.py
+RUN cp ./monkey_patch/factory.py .venv/lib/python3.12/site-packages/conch/open_clip_custom/factory.py
 
 # Finally test the imports
 RUN ["/pipeline/.venv/bin/python", "-m", "pytest", "tests/test_imports.py", "-v", "-s"]

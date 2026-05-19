@@ -73,7 +73,7 @@ class GenPipeline:
         self.embeddings_folder = embeddings_folder
         self.wsi_directories = wsi_directories
         self.report_dataframe_dict = {model: [] for model in self.models_to_use}
-        self.report_dataframe_index_dict = {model: [] for model in self.models_to_use}
+        self.report_dataframe_dict["slide_id"] = []
         self.device = device
 
         self.tcga_wsi_report_dataframe = (
@@ -117,9 +117,9 @@ class GenPipeline:
                 registry=self.registry,
             )
 
-            self.report_df = Counter(
-                name="report_df_counter",
-                documentation="The number of processed isolated reports",
+            self.reports_generated = Counter(
+                name="reports_generated",
+                documentation="The number of reports generated",
                 registry=self.registry,
             )
 
@@ -193,8 +193,9 @@ class GenPipeline:
 
         def batch_tcga_df(tcga_df, batch_size):
             """Helper function that returns batch of the tcga dataframe"""
+            all_slide_ids = list(tcga_df["slide_id"].values)
             for i in range(0, len(tcga_df), batch_size):
-                yield [slide_id for slide_id in tcga_df.iloc[i : i + batch_size].values]
+                yield all_slide_ids[i : i + batch_size]
 
         # Helper transform
         to_pil = ToPILImage()
@@ -204,6 +205,11 @@ class GenPipeline:
             model_name="medgemma", device=self.device
         )
 
+        # Set gen function
+        self.set_function_reference("medgemma")
+
+        # Loop variables
+        slide_ids_list, report_list = [], []
         wsi_count = 0
         # Get batches of slide ids and reports
         for slide_ids in batch_tcga_df(
@@ -284,23 +290,34 @@ class GenPipeline:
                 gc.collect()
                 torch.cuda.empty_cache()
 
-        self.report_dataframe_dict["medgemma"].append(report)
-        self.report_dataframe_index_dict["medgemma"].append(wsi_path)
-        wsi_count += 1
+                # Update variables
+                slide_ids_list.append(slide_id)
+                report_list.append(report)
+                wsi_count += 1
 
-        # Log one report done
-        logging.info(
-            f"WSI {slide_id} processed: ({wsi_count} / {len(self.tcga_wsi_report_dataframe)})"
-        )
+                # Write every report
+                pd.DataFrame(
+                    data={"slide_id": slide_ids_list, "medgemma": report_list}
+                ).to_csv(
+                    os.path.join(self.store_path, "tcga_medgemma_reports.csv"),
+                    index=False,
+                )
 
-        # Remove temporary WSI, the whole folder
-        try:
-            shutil.rmtree(os.path.join(self.store_path, "temp", slide_uuid))
-        except Exception as e:
-            logging.error(f"Unexpected exception when removing temporary WSI {e}")
+                # Log one report done
+                logging.info(
+                    f"WSI {slide_id} processed: ({wsi_count} / {len(self.tcga_wsi_report_dataframe)})"
+                )
 
-        if self.enable_observability:
-            self.medgemma_tcga_counter.set(wsi_count)
+                # Remove temporary WSI, the whole folder
+                try:
+                    shutil.rmtree(os.path.join(self.store_path, "temp", slide_uuid))
+                except Exception as e:
+                    logging.error(
+                        f"Unexpected exception when removing temporary WSI {e}"
+                    )
+
+                if self.enable_observability:
+                    self.medgemma_tcga_counter.set(wsi_count)
 
         return
 
@@ -315,14 +332,36 @@ class GenPipeline:
             _, _, model, tokenizer = model_utils.load_model(
                 model_name="medgemma", device=self.device
             )
+
+            # Set gen function
             self.set_function_reference(model_name="medgemma")
 
+            # Try to load checkpoint
+            try:
+                already_computed = pd.read_csv(
+                    os.path.join(self.store_path, "medgemma_reports.csv")
+                )["slide_id"].to_list()
+            except Exception:
+                logging.info("Report csv not found. Beginning generation")
+                already_computed = []
+
             for directory in self.wsi_directories:
+                # Loop variables
+                slide_ids_list, report_list = [], []
+                wsi_count = 0
+
+                # Filter WSIs that have already been computed
+                wsis_to_compute = [
+                    wsi_path
+                    for wsi_path in os.listdir(directory)
+                    if wsi_path not in already_computed
+                ]
                 for wsi_path in tqdm(
-                    os.listdir(directory),
-                    total=len(os.listdir(directory)),
+                    wsis_to_compute,
+                    total=len(wsis_to_compute),
                     desc="Generating reports with medgemma",
                 ):
+                    # Patching
                     pe = PatchExtractor(
                         wsi_path=os.path.join(directory, wsi_path), patch_size=1024
                     )
@@ -363,19 +402,31 @@ class GenPipeline:
                     gc.collect()
                     torch.cuda.empty_cache()
 
-                    self.report_dataframe_dict["medgemma"].append(report)
-                    self.report_dataframe_index_dict["medgemma"].append(wsi_path)
+                    # Update variables
+                    slide_ids_list.append(wsi_path)
+                    report_list.append(report)
+                    wsi_count += 1
+
+                    # Write CSV
+                    pd.DataFrame(
+                        data={"slide_id": slide_ids_list, "medgemma": report_list}
+                    ).to_csv(
+                        os.path.join(
+                            self.store_path, "wsi_directory_medgemma_reports.csv"
+                        ),
+                        index=False,
+                    )
 
                     # Log one report done
                     logging.info(
-                        f"DONE - NAME: {wsi_path}, model medgemma, patch_size 1024x1024"
+                        f"WSI {wsi_path} processed: ({wsi_count} / {len(os.listdir(directory))})"
                     )
 
                     if self.enable_observability:
-                        self.medgemma_directory_wsi_counter.inc(1)
+                        self.directory_wsi_counter.inc(1)
 
                 if self.enable_observability:
-                    self.medgemma_directory_counter.inc(1)
+                    self.directory_counter.inc(1)
         return
 
     def _generate_reports(self) -> None:
@@ -400,10 +451,14 @@ class GenPipeline:
                 self.set_function_reference(model_name=folder)
                 logging.info(f"Loaded model {folder}")
 
+                # Loop variables
+                slide_ids_list, report_list = [], []
+
                 # Iterate over embeddings
                 for embedding_path in tqdm(
                     os.listdir(os.path.join(self.embeddings_folder, folder)),
                     desc=f"Generating reports for model: {folder}",
+                    total=len(os.listdir(os.path.join(self.embeddings_folder, folder))),
                 ):
                     # Load embedding
                     embedding = torch_from_numpy(
@@ -420,10 +475,13 @@ class GenPipeline:
                         self.device,
                         **self.model_kwargs[folder],
                     )
-                    self.report_dataframe_dict[folder].append(report)
-                    self.report_dataframe_index_dict[folder].append(
-                        embedding_path.split("/")[-1]
-                    )
+
+                    slide_ids_list.append(embedding_path.split("/")[-1])
+                    report_list.append(report)
+
+                    pd.DataFrame(
+                        data={"slide_id": slide_ids_list, folder: report_list}
+                    ).to_csv(os.path.join(self.store_path, f"{folder}_reports.csv"))
 
                     if self.enable_observability:
                         self.reports_generated.inc(1)
@@ -456,15 +514,6 @@ class GenPipeline:
                 self.status.set(2)
 
             self._generate_reports()
+            logging.info("Generation finished")
 
-        logging.info("Generation finished")
-
-        # Write reports
-        for model in self.models_to_use:
-            pd.DataFrame(
-                data=self.report_dataframe_dict[model],
-                index=self.report_dataframe_index_dict[model],
-            ).to_csv(os.path.join(self.store_path, model + "_reports.csv"))
-
-        logging.info(f"Reports written at {self.store_path}")
         return

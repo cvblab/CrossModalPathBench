@@ -8,10 +8,12 @@ dependencies = [
     "accelerate>=0.21.0",
     "bitsandbytes>=0.49.2",
     "captum>=0.7.0",
+    "conch",
     "einops==0.6.1",
     "einops-exts==0.0.4",
     "environs==14.6.0",
     "fairscale>=0.4.13",
+    "faiss-cpu>=1.13.2",
     "fastapi>=0.129.0",
     "gdc-client",
     "gigapath",
@@ -21,6 +23,7 @@ dependencies = [
     "markdown2[all]>=2.5.4",
     "multiprocessing-logging>=0.3.4",
     "musk",
+    "nltk>=3.9.4",
     "numpy>=2.2.6",
     "opencv-python-headless==4.12.0.88",
     "openslide-python>=1.4.3",
@@ -43,13 +46,15 @@ dependencies = [
     "tokenizers==0.21",
     "torchmetrics>=1.9.0",
     "tqdm-loggable>=0.3",
+    "transformers>=4.55.4",
     "uvicorn>=0.41.0",
 ]
 [tool.uv]
 exclude-dependencies = [
     "torch",
     "torchvision",
-    "torchaudio"
+    "torchaudio",
+    "h5py"
 ]
 override-dependencies = [
     "torch",
@@ -61,6 +66,7 @@ override-dependencies = [
 musk = { git = "https://github.com/lilab-stanford/MUSK" }
 gigapath = { git = "https://github.com/prov-gigapath/prov-gigapath/" }
 gdc-client = { git = "https://github.com/NCI-GDC/gdc-client", rev = "8c9efd5062d157bdd5699cd10fdcc0eff74aa95d" }
+conch = { git = "https://github.com/mahmoodlab/CONCH", rev = "141cc09c7d4ff33d8eda562bd75169b457f71a62" }
 
 [tool.ruff]
 exclude = [

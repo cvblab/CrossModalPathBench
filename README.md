@@ -13,8 +13,10 @@ List of available models. More to description to follow.
 
 ### Patch Encoder - Embedding Extraction
 - [x] KEEP
+- [x] PLIP
+- [x] CONCHv1
 - [x] CONCHv1.5
-- [x] Virchow2
+- [x] Virchow
 - [x] MUSK
 - [x] Prov-Gigapath
 - [x] HistGen (DINOv2 modified)
@@ -26,16 +28,17 @@ List of available models. More to description to follow.
 
 ### Text Encoder - Report embedding extraction
 - [x] KEEP
+- [x] PLIP
+- [x] CONCHv1
 - [x] PRISM
 - [x] TITAN
 - [x] MUSK
-- [x] WSI-LLaVa
 
 ### Report generation
-- [?] PRISM
 - [x] WSI-LLaVa
 - [x] HistGen
-- [?] PathOrchestra
+- [x] MedGemma 1.5 4B
+
 
 ## Run with Docker
 The code can be built as a docker image and then ran, follow these steps

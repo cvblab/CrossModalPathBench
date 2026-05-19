@@ -3,6 +3,7 @@ from typing import List, Any, Optional
 import logging
 import re
 import os
+import sys
 
 import torch
 from torchvision import transforms
@@ -26,7 +27,9 @@ GDC_TIMEOUT = 60
 
 # Commit hashes of the HF Repos (CWE-494)
 KEEP_HASH = "28a25d95cc6ba27a7e6fab3f144e13dbafd8b21e"
-VIRCHOW_HASH = "3158645804b69e3f3bc4439d4116edddf0840a72"
+PLIP_HASH = "67ade53ddd32195868f422585f72698ef5d15094"
+VIRCHOW_HASH = "19eebc84ae33e79f1b2d866e6ff90ae50e522f9a"
+CONCHv1_HASH = "f9ca9f877171a28ade80228fb195ac5d79003357"
 TITAN_CONCH_HASH = "dac6773d9961cfc75503440676ff157a2c6e8d2e"
 GIGAPATH_HASH = "eba85dd46097c3eedfcc2a3a9a930baecb6bcc19"
 HISTGEN_HASH = "2553e001996b79160cda8bb93d245d63c842f9e8"
@@ -38,7 +41,9 @@ MEDGEMMA_HASH = "91850547d9f0b2fdd21aa7c5f4f3d1a8a52c243b"
 # Model dictionary
 HASH_DICT = {
     "keep": KEEP_HASH,
-    "conch": TITAN_CONCH_HASH,
+    "plip": PLIP_HASH,
+    "conchv1": CONCHv1_HASH,
+    "conchv1_5": TITAN_CONCH_HASH,
     "virchow": VIRCHOW_HASH,
     "gigapath_patch": GIGAPATH_HASH,
     "histgen_dino": HISTGEN_HASH,
@@ -54,8 +59,10 @@ HASH_DICT = {
 
 # References for the models
 KEEP_REFERENCE = "Astaxanthin/KEEP"
+PLIP_REFERENCE = "vinid/plip"
+CONCHV1_REFERENCE = "hf_hub:MahmoodLab/conch"
 TITAN_CONCH_REFERENCE = "MahmoodLab/TITAN"
-VIRCHOW_REFERENCE = f"hf_hub:paige-ai/Virchow2@{VIRCHOW_HASH}"
+VIRCHOW_REFERENCE = f"hf_hub:paige-ai/Virchow@{VIRCHOW_HASH}"
 GIGAPATH_REFERENCE = "hf_hub:prov-gigapath/prov-gigapath"
 MUSK_REFERENCE = "hf_hub:xiangjx/musk"  # f"hf_hub:xiangjx/musk@{MUSK_HASH}"
 PRISM_REFERENCE = "paige-ai/Prism"
@@ -65,14 +72,16 @@ MEDGEMMA_REFERENCE = "google/medgemma-1.5-4b-it"
 
 HISTGEN_PATH = os.environ.get("HISTGEN_PATH")
 if HISTGEN_PATH is None:
-    raise ValueError("HISTGEN_PATH environment variable is not set!")
+    print("WARNING: HISTGEN_PATH variable is not set.", file=sys.stderr)
 if not os.path.exists(HISTGEN_PATH):
-    raise ValueError("HISTGEN_PATH not found!")
+    print("WARNING: HISTGEN_PATH does not exist.", file=sys.stderr)
 
 # Model dictionary
 MODEL_DICT = {
     "keep": KEEP_REFERENCE,
-    "conch": TITAN_CONCH_REFERENCE,
+    "plip": PLIP_REFERENCE,
+    "conchv1": CONCHV1_REFERENCE,
+    "conchv1_5": TITAN_CONCH_REFERENCE,
     "virchow": VIRCHOW_REFERENCE,
     "gigapath_patch": GIGAPATH_REFERENCE,
     "gigapath_slide": GIGAPATH_REFERENCE,
@@ -87,7 +96,9 @@ MODEL_DICT = {
 
 MP_MODELS = [
     "keep",
-    "conch",
+    "plip",
+    "conchv1",
+    "conchv1_5",
     "conch_titan",
     "virchow",
     "virchow_prism",
@@ -101,19 +112,19 @@ GEN_MODELS = ["histgen", "wsi_llava", "medgemma"]
 NO_IMAGE_EMBEDDING = ["histgen", "wsi_llava"]
 NO_TEXT_EMBEDDING = [
     "virchow",
-    "conch",
+    "conchv1_5",
     "gigapath_patch",
     "gigapath_slide",
     "histgen_dino",
 ]
-NO_METADATA = ["wsi_llava"]
+
 MISSING_REPORT_VALUE = "unknown"
 
 # Tokenizers Max Length
 MUSK_TOKENIZER_MAX_LENGTH = 512  # DO NOT change this, if this is set to, for example, 1024, you will get a CUDA kernel error.
-TOKENIZER_MAX_LENGTH = 1024
+TOKENIZER_MAX_LENGTH = 2048
 
-# Default WSI_LLaVa prompt
+# Default WSI_LLaVa and MedGemma 1.5 prompt
 WSI_LLAVA_PROMPT = "Generate a comprehensive pathology report for this slide."
 MEDGEMMA_PROMPT = "Analyze these pathology patches and given an estimated gleason score, TIMM Staging, the type of organ you see, and the amount of proliferation and differentiation."
 
@@ -148,6 +159,18 @@ KEEP_TRANSFORMS = transforms.Compose(
     ]
 )
 
+PLIP_TRANSFORMS = transforms.Compose(
+    [
+        transforms.Resize(224, interpolation=transforms.InterpolationMode.BICUBIC),
+        transforms.CenterCrop((224, 224)),
+        MaybeToTensor(),
+        transforms.Normalize(
+            mean=[0.48145466, 0.4578275, 0.40821073],
+            std=[0.26862954, 0.26130258, 0.27577711],
+        ),
+    ]
+)
+
 VIRCHOW_TRANSFORMS = transforms.Compose(
     [
         transforms.Resize(
@@ -164,7 +187,24 @@ VIRCHOW_TRANSFORMS = transforms.Compose(
     ]
 )
 
-CONCH_TRANSFORMS = transforms.Compose(
+CONCHV1_TRANSFORMS = transforms.Compose(
+    [
+        transforms.Resize(
+            size=448,
+            interpolation=transforms.InterpolationMode.BICUBIC,
+            max_size=None,
+            antialias=True,
+        ),
+        transforms.CenterCrop(size=(448, 448)),
+        MaybeToTensor(),
+        transforms.Normalize(
+            mean=(0.48145466, 0.4578275, 0.40821073),
+            std=(0.26862954, 0.26130258, 0.27577711),
+        ),
+    ]
+)
+
+CONCHV1_5_TRANSFORMS = transforms.Compose(
     [
         transforms.Resize(
             size=448,
@@ -232,7 +272,9 @@ MEDGEMMA_MAX_PATCHES = 125
 
 MODEL_PRIORITY = {
     "keep": 0,
-    "conch": 0,
+    "plip": 0,
+    "conchv1": 0,
+    "conchv1_5": 0,
     "virchow": 0,
     "gigapath_patch": 0,
     "gigapath_slide": 1,
@@ -313,9 +355,6 @@ class PipelineSettings(BaseSettings):
             try:
                 MODEL_DICT[model]
             except KeyError:
-                logging.exception(
-                    f"model '{model}' is not implemented, available models are: {list(MODEL_DICT.keys())}"
-                )
                 raise KeyError(
                     f"model '{model}' is not implemented, available models are: {list(MODEL_DICT.keys())}"
                 )
@@ -325,12 +364,12 @@ class PipelineSettings(BaseSettings):
             model for model in models_to_use if model not in NO_IMAGE_EMBEDDING
         ]
 
-        # If we load TITAN or PRISM or Gigapath_slide, they need also their patch encoders (conch and virchow2), in case we forgot
+        # If we load TITAN or PRISM or Gigapath_slide, they need also their patch encoders (conch and virchow), in case we forgot
         # to put them in the list we add them
-        if "titan" in models_to_use and "conch" not in models_to_use:
-            models_to_use = ["conch"] + models_to_use
+        if "titan" in models_to_use and "conchv1_5" not in models_to_use:
+            models_to_use = ["conchv1_5"] + models_to_use
             logging.warning(
-                "Added conch to models because titan was asked without conch"
+                "Added conchv1_5 to models because titan was asked without conchv1_5"
             )
 
         if "prism" in models_to_use and "virchow" not in models_to_use:

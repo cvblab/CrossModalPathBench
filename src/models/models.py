@@ -12,8 +12,10 @@ from config.config import (
 )
 from config.config import (
     KEEP_TRANSFORMS,
+    PLIP_TRANSFORMS,
     VIRCHOW_TRANSFORMS,
-    CONCH_TRANSFORMS,
+    CONCHV1_TRANSFORMS,
+    CONCHV1_5_TRANSFORMS,
     GIGAPATH_TRANSFORMS,
     MUSK_TRANSFORMS,
     HISTGEN_PATH,
@@ -42,8 +44,12 @@ import timm
 from timm.layers import SwiGLUPacked
 
 from transformers import XLMRobertaTokenizer
+from transformers import CLIPModel, CLIPProcessor
 
 from gigapath import slide_encoder as gigapath_slide_encoder
+
+from conch.open_clip_custom import create_model_from_pretrained
+from conch.open_clip_custom import get_tokenizer as conch_get_tokenizer
 
 from musk import utils as musk_utils
 from musk import modeling  # noqa
@@ -147,7 +153,28 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
         )
         text_encoder = keep.text
 
-    elif model_name == "conch":
+    elif model_name == "plip":
+        vision_encoder = CLIPModel.from_pretrained(
+            MODEL_DICT[model_name], revision=HASH_DICT[model_name]
+        )
+        img_transforms = PLIP_TRANSFORMS
+
+        # Copy reference since vision_encoder variable is used for both img and text embeddings
+        text_encoder = vision_encoder
+        tokenizer = CLIPProcessor.from_pretrained(
+            MODEL_DICT[model_name], revision=HASH_DICT[model_name]
+        )
+
+    elif model_name == "conchv1":
+        vision_encoder, _ = create_model_from_pretrained(
+            "conch_ViT-B-16", MODEL_DICT[model_name]
+        )
+        img_transforms = CONCHV1_TRANSFORMS
+
+        text_encoder = vision_encoder
+        tokenizer = conch_get_tokenizer()
+
+    elif model_name == "conchv1_5":
         # Load whole model (the reference here is to load TITAN, which implements the return_conch() function)
         conch = AutoModel.from_pretrained(
             MODEL_DICT[model_name],
@@ -156,9 +183,9 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
         )
 
         vision_encoder, _ = conch.return_conch()
-        img_transforms = CONCH_TRANSFORMS
+        img_transforms = CONCHV1_5_TRANSFORMS
 
-        # CONCH does not have text encoder
+        # CONCHv1.5 does not have text encoder
         text_encoder, tokenizer = None, None
 
     elif model_name == "virchow":
@@ -181,7 +208,7 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
 
             # Get the state_dict and fix it
             state_dict = timm.models.load_state_dict_from_hf(
-                f"paige-ai/Virchow2@{VIRCHOW_HASH}"
+                f"paige-ai/Virchow@{VIRCHOW_HASH}"
             )
             vision_encoder.load_state_dict(
                 utils.fix_state_dict(state_dict), strict=True
@@ -189,10 +216,9 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
 
         img_transforms = VIRCHOW_TRANSFORMS
 
-        # Virchow2 does not have text encoder
+        # Virchow does not have text encoder
         text_encoder, tokenizer = None, None
 
-    # TODO: Don't fix state_dict if keys are already 'gamma'
     elif model_name == "gigapath_patch":
         vision_encoder = timm.create_model(MODEL_DICT[model_name], pretrained=False)
         # Get the state_dict and fix it
@@ -200,6 +226,7 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
             f"prov-gigapath/prov-gigapath@{GIGAPATH_HASH}"
         )
 
+        # Don't fix state_dict if keys are already 'gamma'
         try:
             vision_encoder.load_state_dict(
                 utils.fix_state_dict(state_dict), strict=True
@@ -280,27 +307,22 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
         img_transforms = None
 
         # Like with MUSK, copy the reference, TITAN, implements method to get text embeddings
-        text_encoder = vision_encoder.text_encoder
-        tokenizer = text_encoder.tokenizer
+        text_encoder = vision_encoder
+        tokenizer = text_encoder.text_encoder.tokenizer
 
     elif model_name == "prism":
-        prism = AutoModel.from_pretrained(
+        vision_encoder = AutoModel.from_pretrained(
             MODEL_DICT[model_name],
             trust_remote_code=True,
             revision=HASH_DICT[model_name],
         )
 
-        # PRISM returns two things:
-        # Image embedding
-        # Image latents - we need this to encode text also.
-        vision_encoder = CustomPRISMVision(prism)
-
-        # PRISM uses Virchow2 embeddings, in the main pipeline PRISM is treated as a special case
+        # PRISM uses Virchow embeddings, in the main pipeline PRISM is treated as a special case
         img_transforms = None
 
-        # Text part
-        tokenizer = prism.text_decoder.tokenizer
-        text_encoder = CustomPRISMText(prism)
+        # Copy references
+        tokenizer = vision_encoder
+        text_encoder = vision_encoder
 
     # Gigapath slide is a special case, which is handled at pipeline.py
     elif model_name == "gigapath_slide":
@@ -342,35 +364,6 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
         text_encoder.eval()
 
     return vision_encoder, img_transforms, text_encoder, tokenizer
-
-
-class CustomPRISMVision(torch.nn.Module):
-    def __init__(self, prism, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.image_resampler = prism.image_resampler
-        self.img_to_latents = prism.img_to_latents
-
-    def forward(self, x):
-        reprs = self.image_resampler(x)
-        image_embedding = self.img_to_latents(reprs["image_embedding"])
-
-        return image_embedding, reprs["image_latents"]
-
-
-class CustomPRISMText(torch.nn.Module):
-    def __init__(self, prism, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        self.text_encoder = prism.text_decoder
-        self.text_to_latents = prism.text_to_latents
-
-    def forward(self, input_ids, key_value_states):
-        decoder_out = self.text_encoder(
-            input_ids=input_ids, key_value_states=key_value_states
-        )
-        text_embedding = self.text_to_latents(decoder_out["text_embedding"])
-
-        return text_embedding
 
 
 # Mean pooling for a single global vector

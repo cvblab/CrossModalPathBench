@@ -6,8 +6,11 @@ from typing import Tuple
 from config.config import TOKENIZER_MAX_LENGTH, MUSK_TOKENIZER_MAX_LENGTH
 
 from musk import utils as musk_utils
+from conch.open_clip_custom import tokenize as conch_v1_tokenize
 
 
+@torch.no_grad
+@torch.inference_mode
 def get_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.ndarray:
     """
     Generates the patch embedding.
@@ -25,6 +28,51 @@ def get_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.ndarr
     return vision_encoder(patch.to(device)).cpu().numpy()
 
 
+@torch.no_grad
+@torch.inference_mode
+def get_plip_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.ndarray:
+    """
+    Generates the plip embedding.
+    The embedding is returned as a numpy array
+
+    :param vision_encoder: The vision_encoder
+    :param patch: The patch, as a torch.Tensor
+    :param device: Device
+    :type patch: torch.Tensor
+    :type device: str
+    :return: The embedding of patches.
+    :rtype: np.ndarray
+    """
+    patch = patch.to(device)
+    return vision_encoder.get_image_features(patch).cpu().numpy()
+
+
+@torch.no_grad
+@torch.inference_mode
+def get_conchv1_patch_embeddings(vision_encoder, patch, device):
+    """
+    Generates the CONCHv1 patch embeddings.
+    The embedding is returned as a numpy array
+
+    :param vision_encoder: The vision_encoder
+    :param patch: The patch, as a torch.Tensor
+    :param device: Device
+    :type patch: torch.Tensor
+    :type device: str
+    :return: The embedding of patches.
+    :rtype: np.ndarray
+    """
+
+    patch = patch.to(device)
+    return (
+        vision_encoder.encode_image(patch, proj_contrast=True, normalize=True)
+        .cpu()
+        .numpy()
+    )
+
+
+@torch.no_grad
+@torch.inference_mode
 def get_virchow_patch_embeddings(
     vision_encoder, patch: torch.Tensor, device: str
 ) -> np.ndarray:
@@ -41,17 +89,20 @@ def get_virchow_patch_embeddings(
     :rtype: np.ndarray
     """
 
-    # All this code is take from official Virchow2 repo
+    # All this code is take from official Virchow repo
     embedding = vision_encoder(patch.to(device))
 
     class_token = embedding[:, 0]
-    patch_tokens = embedding[:, 5:]
+    patch_tokens = embedding[:, 1:]
 
     # concatenate class token and average pool of patch tokens
     embedding = torch.cat([class_token, patch_tokens.mean(1)], dim=-1)
+
     return embedding.cpu().numpy()
 
 
+@torch.no_grad
+@torch.inference_mode
 def get_musk_patch_embeddings(
     vision_encoder, patch: torch.Tensor, device: str
 ) -> np.ndarray:
@@ -80,6 +131,8 @@ def get_musk_patch_embeddings(
     return embedding.cpu().numpy()
 
 
+@torch.no_grad
+@torch.inference_mode
 def get_gigapath_patch_embeddings(
     vision_encoder, patch: torch.Tensor, device: str
 ) -> np.ndarray:
@@ -101,6 +154,8 @@ def get_gigapath_patch_embeddings(
 # -------------------------------=| Text Embeddings |=-------------------------------------
 
 
+@torch.no_grad
+@torch.inference_mode
 def get_keep_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
     """
     Generates the text embedding using the KEEP model.
@@ -112,18 +167,83 @@ def get_keep_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
 
     :param text_encoder: The text_encoder, we assume is a KEEP instance.
     :param input_ids: The tokenized report.
-    :param device: Device
+
     :type input_ids: torch.Tensor
-    :type device: str
+
     :return: The embedding of report computed by KEEP
     :rtype: np.ndarray
     """
-    return text_encoder(**kwargs).pooler_output.cpu().numpy()
+    input_ids, attention_mask, token_type_ids = (
+        kwargs.get("input_ids"),
+        kwargs.get("attention_mask"),
+        kwargs.get("token_type_ids"),
+    )
+    return (
+        text_encoder(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            token_type_ids=token_type_ids,
+        )
+        .pooler_output.cpu()
+        .numpy()
+    )
 
 
+@torch.no_grad
+@torch.inference_mode
+def get_plip_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
+    """
+    Generates the text embedding using the PLIP model.
+    The embedding is returned as a numpy array
+
+    **kwargs are:
+    - input_ids: torch.Tensor
+    - attention_mask: torch.Tensor
+
+    :param text_encoder: The text_encoder, we assume is a PLIP instance.
+    :param input_ids: The tokenized report.
+    :param device: Device
+
+    :type input_ids: torch.Tensor
+    :type device: str
+    :return: The embedding of the report computed by PLIP
+    :rtype: np.ndarray
+    """
+    input_ids, attention_mask = kwargs.get("input_ids"), kwargs.get("attention_mask")
+    return (
+        text_encoder.get_text_features(
+            input_ids=input_ids, attention_mask=attention_mask
+        )
+        .cpu()
+        .numpy()
+    )
+
+
+@torch.no_grad
+@torch.inference_mode
+def get_conchv1_text_embeddings(text_encoder, **kwargs):
+    """
+    Generates the text embedding using the CONCHv1 model.
+    The embedding is returned as a numpy array
+
+    **kwargs are:
+    - input_ids: torch.Tensor
+
+    :param text_encoder: The text_encoder, we assume is a KEEP instance.
+    :param input_ids: The tokenized report.
+    :type input_ids: torch.Tensor
+    :return: The embedding of report computed by CONCHv1
+    :rtype: np.ndarray
+    """
+    input_ids = kwargs.get("input_ids")
+    return text_encoder.encode_text(input_ids).cpu().numpy()
+
+
+@torch.no_grad
+@torch.inference_mode
 def get_titan_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
     """
-    Generates the text embedding using the TITAN model.
+    Generates the text embedding using the TITAN model. This embedding is already projected for cross-modal retrieval
     The embedding is returned as a numpy array
 
     :param text_encoder: The text_encoder, we assume is a TITAN instance.
@@ -136,35 +256,46 @@ def get_titan_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
     """
 
     input_ids = kwargs.pop("input_ids")
-    input_ids = input_ids[:, :-1]  # CLS token
-    embedding, _ = text_encoder(input_ids)
+    embedding = text_encoder.encode_text(input_ids=input_ids, normalize=True)
 
     return embedding.cpu().numpy()
 
 
+@torch.no_grad
+@torch.inference_mode
 def get_prism_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
     """
-    Generates the text embedding using the PRISM model.
+    Generates the text embedding using the PRISM model. This embeddings is already projected for cross-modal retrieval
     The embedding is returned as a numpy array
 
-    :param text_encoder: The text_encoder, we assume is a PRISM.text_decoder instance.
+    :param text_encoder: The text_encoder, we assume is a PRISM instance.
     :param input_ids: The tokenized report.
-    :param patch_latents: Patch embeddings (shape B x 512 x 2560)
-    :param device: Device
+    :param patch_embeddings: Patch embeddings extracted with VIRCHOW
 
     **kwargs are:
     - input_ids: torch.Tensor
-    - patch_latents: torch.Tensor
 
-    :return: The embedding of report computed by PRISM
+    :return: The embedding of the report computed by PRISM
     :rtype: np.ndarray
     """
-    input_ids, patch_latents = kwargs.pop("input_ids"), kwargs.pop("patch_latents")
-    return (
-        text_encoder(input_ids=input_ids, key_value_states=patch_latents).cpu().numpy()
+    input_ids = kwargs.get("input_ids")
+    device = kwargs.get("device")
+
+    dummy_image_latents = torch.zeros((1, 1, 2560), device=device)
+    dummy_mask = torch.ones((1, 1), device=device, dtype=torch.bool)
+    # Pass through the text decoder
+    decoder_out = text_encoder(
+        input_ids=input_ids, tile_embeddings=dummy_image_latents, tile_mask=dummy_mask
     )
 
+    # Project into the shared retrieval space
+    report = text_encoder.text_to_latents(decoder_out["text_embedding"])
 
+    return report.cpu().numpy()
+
+
+@torch.no_grad
+@torch.inference_mode
 def get_musk_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
     """
     Generates the text embeddings using MUSK.
@@ -193,27 +324,9 @@ def get_musk_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
     return embedding.cpu().numpy()
 
 
-def get_wsi_llava_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
-    """
-    Generates the text embedding using the WSI_LLaVa model.
-    The embedding is returned as a numpy array
-
-    **kwargs are:
-    - input_ids: torch.Tensor
-
-    :param text_encoder: The text_encoder, we assume is a WSI_LLaVa instance.
-    :return: The embedding of report computed by WSI_LLaVa
-    :rtype: np.ndarray
-    """
-    return (
-        text_encoder(**kwargs, output_hidden_states=True)
-        .last_hidden_state[:, -1, :]
-        .cpu()
-        .numpy()
-    )
-
-
 # -------------------------------=| Slide Embeddings |=--------------------------------------
+@torch.no_grad
+@torch.inference_mode
 def get_titan_slide_embedding(
     vision_encoder,
     device: str,
@@ -222,7 +335,8 @@ def get_titan_slide_embedding(
     patch_size_lv0: int,
 ) -> np.ndarray:
     """
-    Computes slide embeddings with TITAN
+    Computes slide embeddings with TITAN. \n
+    WARNING: This returns the embeddings without the projection for cross-modal retrieval
 
     :param vision_encoder: The vision_encoder, we assume is a TITAN instance.
     :param device: Device
@@ -238,7 +352,7 @@ def get_titan_slide_embedding(
     :return: The embedding of slide computed by TITAN
     :rtype: np.ndarray
     """
-    # TODO: Change to autocast to float16
+
     # In theory, torch.unsqueeze(0) is unnecessary for TITAN
     patch_embeddings = patch_embeddings.to(device).unsqueeze(0)
     coords = coords.to(device).unsqueeze(0)
@@ -246,14 +360,18 @@ def get_titan_slide_embedding(
     slide_embedding = vision_encoder.encode_slide_from_patch_features(
         patch_embeddings, coords, patch_size_lv0
     )
+
     return slide_embedding.cpu().numpy()
 
 
+@torch.no_grad
+@torch.inference_mode
 def get_prism_slide_embedding(
     vision_encoder, device: str, patch_embeddings: torch.Tensor
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Computes slide embeddings with PRISM
+    Computes slide embeddings with PRISM. \n
+    WARNING: This returns the embedding without the project for cross-modal retrieval
 
     :param vision_encoder: The vision_encoder, we assume is a PRISM instance.
     :param device: Device
@@ -266,12 +384,16 @@ def get_prism_slide_embedding(
     :rtype: Tuple[np.ndarray, np.ndarray]
     """
     patch_embeddings = patch_embeddings.to(device).unsqueeze(0)
+    with torch.autocast("cuda", torch.float16):
+        reprs = vision_encoder.slide_representations(patch_embeddings)[
+            "image_embedding"
+        ]
 
-    # vision_encoder = prism.image_resampler
-    image_embedding, image_latents = vision_encoder(patch_embeddings)
-    return image_embedding.cpu().numpy(), image_latents.cpu().numpy()
+    return reprs.cpu().numpy()
 
 
+@torch.no_grad
+@torch.inference_mode
 def get_gigapath_slide_embedding(
     vision_encoder, device: str, patch_embeddings: torch.Tensor, coords: np.ndarray
 ) -> np.ndarray:
@@ -286,7 +408,7 @@ def get_gigapath_slide_embedding(
     :type patch_embeddings: torch.Tensor
 
     :return: The embedding of slide computed by prov-gigapath slide encoder
-    :rtype: Tuple[np.ndarray, np.ndarray]
+    :rtype: np.ndarray
     """
     patch_embeddings = patch_embeddings.to(device).to(torch.float16).unsqueeze(0)
     coords = torch.from_numpy(coords).long()
@@ -297,6 +419,8 @@ def get_gigapath_slide_embedding(
 
 # -------------------------------=| Tokenizing functions |=----------------------------------------
 # All of them return dict so that text_embedding function can handle multiple parameters
+@torch.no_grad
+@torch.inference_mode
 def keep_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
     """
     Tokenizes a text with KEEP's tokenizer.
@@ -319,6 +443,53 @@ def keep_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
     ).to(device)
 
 
+@torch.no_grad
+@torch.inference_mode
+def plip_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
+    """
+    Tokenizes a text with PLIP's tokenizer.
+
+    :param text: The text to tokenize
+    :param tokenizer: The tokenizer
+    :param device: Device
+    :type text: str
+    :type device: str
+
+    :return: tokenized_text
+    :rtype: dict[str, torch.Tensor]
+    """
+
+    return tokenizer(
+        text,
+        max_length=77,  # PLIP has a hard-coded maximum context window of 77 tokens for its text encoder.
+        truncation=True,
+        return_tensors="pt",
+    ).to(device)
+
+
+@torch.no_grad
+@torch.inference_mode
+def conchv1_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
+    """
+    Tokenizes a text with CONCHv1's tokenizer.
+
+    :param text: The text to tokenize
+    :param tokenizer: The tokenizer
+    :param device: Device
+    :type text: str
+    :type device: str
+
+    :return: tokenized_text
+    :rtype:dict[str, torch.Tensor]
+    """
+
+    return {
+        "input_ids": conch_v1_tokenize(texts=[text], tokenizer=tokenizer).to(device)
+    }
+
+
+@torch.no_grad
+@torch.inference_mode
 def titan_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
     """
     Tokenizes a text with TITAN's tokenizer.
@@ -333,9 +504,11 @@ def titan_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]
     :rtype: dict[str, torch.Tensor]
     """
 
-    return {"input_ids": tokenizer(text, context_length=512).to(device)}
+    return {"input_ids": tokenizer(text, context_length=2048).to(device)}
 
 
+@torch.no_grad
+@torch.inference_mode
 def prism_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
     """
     Tokenizes a text with PRISM's tokenizer.
@@ -349,20 +522,12 @@ def prism_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]
     :return: tokenized_text
     :rtype: dict[str, torch.Tensor]
     """
-    text = [t + tokenizer.eos_token for t in [text]]
-
-    text_tokenised = tokenizer(
-        text=text,
-        add_special_tokens=True,
-        padding=True,
-        return_tensors="pt",
-        return_token_type_ids=False,
-        return_attention_mask=False,
-    )
-
-    return {"input_ids": text_tokenised["input_ids"].to(device)}
+    tokenized_text = tokenizer.tokenize([text]).to(device)
+    return {"input_ids": tokenized_text}
 
 
+@torch.no_grad
+@torch.inference_mode
 def musk_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
     """
     Tokenizes a text with MUSK's tokenizer.
@@ -385,38 +550,43 @@ def musk_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
     }
 
 
-# TODO: change to tokenizer_image_token
-def wsi_llava_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
+# ---------------------=| Retrieval |=---------------------------
+def get_retrieval_titan_slide_embedding(
+    vision_encoder, slide_embedding: torch.Tensor, device: str
+) -> np.ndarray:
     """
-    Tokenizes a text with WSI_LLaVa's tokenizer.
+    Computes and returns TITAN slide embeddings for cross-modal retrieval
 
-    :param text: The text to tokenize
-    :param tokenizer: The tokenizer, here we assume is a WSI_LLaVa's tokenizer
-    :param device: Device
-    :type text: str
+    :param: vision_encoder: TITAN model
+    :param slide_embeddings: Slide embedding of titan, computed by get_titan_slide_embedding
+    :param device: device
+
+    :type slide_embeddings: torch.Tensor
     :type device: str
-
-    :return: tokenized_text
-    :rtype: dict[str, torch.Tensor]
     """
+    slide_embedding = slide_embedding.float().to(device).unsqueeze(0)
 
-    inputs = tokenizer(text, return_tensors="pt").to(device)
-    return inputs
+    # Pass slide embedding through retrieval head
+    slide_embedding = slide_embedding @ vision_encoder.vision_encoder.proj
+    slide_embedding = torch.nn.functional.normalize(slide_embedding, dim=-1)
+
+    return slide_embedding.squeeze(0).cpu().numpy()
 
 
-def medgemma_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
+def get_retrieval_prism_slide_embedding(
+    vision_encoder, slide_embedding: torch.Tensor, device: str
+) -> np.ndarray:
     """
-    Tokenizes a text with MedGemma's tokenizer.
+    Computes and returns PRISM slide embeddings for cross-modal retrieval
 
-    :param text: The text to tokenize
-    :param tokenizer: The tokenizer, here we assume is a MedGemma's tokenizer
-    :param device: Device
-    :type text: str
+    :param: vision_encoder: PRISM model
+    :param slide_embeddings: Slide embedding of PRISM, computed by get_prism_slide_embedding
+    :param device: device
+
+    :type slide_embeddings: torch.Tensor
     :type device: str
-
-    :return: tokenized_text
-    :rtype: dict[str, torch.Tensor]
     """
+    slide_embedding = slide_embedding.to(device)
+    slide_embedding = vision_encoder.img_to_latents(slide_embedding)
 
-    input_ids = tokenizer(text, return_tensors="pt").input_ids.to(device)
-    return {"input_ids": input_ids}
+    return slide_embedding.cpu().numpy()

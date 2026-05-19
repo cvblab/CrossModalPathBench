@@ -307,3 +307,19 @@ def get_slide_grids(coords: np.ndarray, patch_stride: int) -> int:
 
     # 224 if max index is smaller than 224 to stay consistent with pre-training. (CenterCrop(224))
     return int(max(224, grid_coords.max().item() + 1))
+
+
+def exclude_dimensions(data: np.ndarray, dims_to_remove: Iterable[int]) -> np.ndarray:
+    """
+    Removes specific dimensions from the embedding data
+
+    :param data: np.ndarray of shape [N, D]
+    :param dims_to_remove: List of dimensions to drop
+
+    :type data: np.ndarray
+    :type dims_to_remove: Iterable[int]
+
+    :return: Reduced np.ndarray of shape [N, D - len(dims_to_remove)]
+    """
+    # FAISS needs the array to be contiguous in memory
+    return np.ascontiguousarray(np.delete(data, dims_to_remove, axis=1))

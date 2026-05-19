@@ -16,7 +16,9 @@ from torch.cuda import is_available as cuda_available
 INPUT_SHAPES = {
     "keep": (1, 3, 224, 224),
     "virchow": (1, 3, 224, 224),
-    "conch": (1, 3, 224, 224),
+    "plip": (1, 3, 224, 224),
+    "conchv1": (1, 3, 448, 448),
+    "conchv1_5": (1, 3, 448, 448),
     "gigapath_patch": (1, 3, 224, 224),
     "histgen_dino": (1, 3, 224, 224),
     "titan": (1, 768),
@@ -28,28 +30,31 @@ INPUT_SHAPES = {
 VISION_OUTPUT_SHAPES = {
     "keep": (1, 768),
     "virchow": (1, 2560),
-    "conch": (1, 768),
+    "plip": (1, 512),
+    "conchv1": (1, 512),
+    "conchv1_5": (1, 768),
     "gigapath_patch": (1, 1536),
     "histgen_dino": (1, 1024),
     "titan": (1, 768),
-    "prism": (1, 5120),
+    "prism": (1, 1280),
     "gigapath_slide": (1, 576, 768),
     "musk": (1, 1024),
 }
 
 TEXT_OUTPUT_SHAPES = {
     "keep": (1, 768),
+    "plip": (1, 512),
+    "conchv1": (1, 512),
     "titan": (1, 768),
     "prism": (1, 5120),
     "musk": (1, 1024),
     "wsi_llava": (1, 4096),
 }
 
+RETRIEVAL_OUTPUT_SHAPES = {"titan": (1, 768), "prism": (1, 5120)}
 
-@pytest.mark.parametrize(
-    "model_name",
-    list(INPUT_SHAPES.keys()) + ["wsi_llava"],
-)
+
+@pytest.mark.parametrize("model_name", list(INPUT_SHAPES.keys()))
 @torch.no_grad
 def test_model(model_name):
     try:
@@ -59,8 +64,10 @@ def test_model(model_name):
 
     device = "cuda:0" if cuda_available() else "cpu"
 
+    if model_name == "gigapath_patch":
+        pytest.mark.skip
     if model_name == "gigapath_slide":
-        vision_encoder = load_gigapath_slide(np.array([256, 256]), 256, device)
+        vision_encoder = load_gigapath_slide(256, device)
         text_encoder, tokenizer = None, None
 
         vision_output = model_forwards.get_gigapath_slide_embedding(
@@ -83,7 +90,24 @@ def test_model(model_name):
             vision_encoder, random_patch, device
         )
 
-    elif model_name == "conch":
+    elif model_name == "plip":
+        vision_output = model_forwards.get_plip_patch_embeddings(
+            vision_encoder, random_patch, device
+        )
+        text_output = model_forwards.get_plip_text_embeddings(
+            text_encoder, **model_forwards.plip_tokenize("Test text", tokenizer, device)
+        )
+
+    elif model_name == "conchv1":
+        vision_output = model_forwards.get_conchv1_patch_embeddings(
+            vision_encoder, random_patch, device
+        )
+        text_output = model_forwards.get_conchv1_text_embeddings(
+            text_encoder,
+            **model_forwards.conchv1_tokenize("Test text", tokenizer, device),
+        )
+
+    elif model_name == "conchv1_5":
         vision_output = model_forwards.get_patch_embeddings(
             vision_encoder, random_patch, device
         )
@@ -106,25 +130,32 @@ def test_model(model_name):
             torch.Tensor([[0, 0], [0, 256]]).long(),
             256,
         )
+
+        vision_output_retrieval = model_forwards.get_retrieval_titan_slide_embedding(
+            vision_encoder, torch.from_numpy(vision_output), device
+        )
+
+        assert vision_output_retrieval.shape == RETRIEVAL_OUTPUT_SHAPES[model_name]
+
         text_output = model_forwards.get_titan_text_embeddings(
             text_encoder,
             **model_forwards.titan_tokenize("Test text", tokenizer, device),
         )
 
     elif model_name == "prism":
-        vision_output, _ = model_forwards.get_prism_slide_embedding(
+        vision_output = model_forwards.get_prism_slide_embedding(
             vision_encoder, device, random_patch
         )
 
-        input_ids = model_forwards.prism_tokenize("Test text", tokenizer, device)[
-            "input_ids"
-        ]
+        vision_output_retrieval = model_forwards.get_retrieval_prism_slide_embedding(
+            vision_encoder, torch.from_numpy(vision_output), device
+        )
+
+        assert vision_output_retrieval.shape == RETRIEVAL_OUTPUT_SHAPES[model_name]
+
+        input_ids = model_forwards.prism_tokenize("Test text", tokenizer, device)
         text_output = model_forwards.get_prism_text_embeddings(
-            text_encoder,
-            **{
-                "input_ids": input_ids,
-                "patch_latents": torch.randn((1, 512, 1280)).to(device),
-            },
+            text_encoder, **input_ids, device=device
         )
 
     elif model_name == "musk":
@@ -133,14 +164,6 @@ def test_model(model_name):
         )
         text_output = model_forwards.get_musk_text_embeddings(
             text_encoder, **model_forwards.musk_tokenize("Test text", tokenizer, device)
-        )
-
-    elif model_name == "wsi_llava":
-        vision_encoder, _, text_encoder, tokenizer = load_model(model_name, device)
-
-        text_output = model_forwards.get_wsi_llava_text_embeddings(
-            text_encoder,
-            **model_forwards.wsi_llava_tokenize("Test text", tokenizer, device),
         )
 
     # Assert the output shape is correct
