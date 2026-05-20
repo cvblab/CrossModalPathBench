@@ -1,15 +1,15 @@
 import os
 import hashlib
 import json
-from typing import Iterable, Tuple
+from typing import Iterable
 
 from config.config import MODEL_DICT, HASH_DICT
 
 import numpy as np
-import cv2
 import pyvips
 
 from huggingface_hub import hf_hub_download, snapshot_download
+from open_clip.factory import _MODEL_CONFIGS
 
 
 def check_md5(path: str, target_md5: str) -> bool:
@@ -69,94 +69,6 @@ def repair_tif(file_path: str, dest_path: str = None) -> None:
     )
 
     return
-
-
-# Taken from CLAM and optimized
-def isWhitePatch(patch: np.ndarray, white_threshold: int = 15) -> bool:
-    """
-    Checks if the given patch is a white patch.
-
-    :param patch: The patch as a array
-    :param white_threshold: Saturation threshold from which to consider that is a white patch (default 15)
-    :type patch: np.ndarray
-    :type white_threshold: int
-    """
-    # Convert to HSV on the fly and compute mean color
-    return np.mean(cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)) < white_threshold
-
-
-# Taken from CLAM and optimized
-def isBlackPatch(patch, black_threshold: int = 50) -> bool:
-    """
-    Checks if the given patch is a black patch.
-
-    :param patch: The patch as a array
-    :param black_threshold: Mean RGB Color threshold from which if the mean color is less, we consider it is a black patch(default 50)
-    :type patch: np.ndarray
-    :type black_threshold: int
-    """
-    return np.all(np.mean(patch, axis=(0, 1)) < black_threshold)
-
-
-# Taken from CLAM and optimized
-def check_in_holes(
-    holes: Iterable[np.ndarray], point: Tuple[int, int], patch_size: int
-) -> bool:
-    """
-    Checks if the point is inside a hole in the WSI.
-
-    :param holes: Holes obtained via cv2
-    :type holes: Iterable[np.ndarray]
-    :param point: The point to check
-    :type point: Tuple[int, int]
-    :param patch_size: The patch size
-    :type patch_size: int
-    :return: True if the point is inside a hole, False otherwise
-    :rtype: bool
-    """
-    for hole in holes:
-        if (
-            cv2.pointPolygonTest(
-                hole, (point[0] + patch_size / 2, point[1] + patch_size / 2), False
-            )
-            > 0
-        ):
-            return True
-    return False
-
-
-# Taken from CLAM and optimized (isInContourV3_Easy)
-def check_contour(contour: np.ndarray, point: np.ndarray, patch_size: int) -> bool:
-    """
-    Checks if a point is inside the given contour
-
-    :param contour: The contour
-    :type contour: np.ndarray
-    :param point: Description
-    :type point: np.ndarray
-    :param patch_size: Patch size
-    :type patch_size: int
-    :return: True if point inside contour False otherwise
-    :rtype: bool
-    """
-
-    shift = patch_size // 4
-    center = (point[0] + patch_size // 2, point[1] + patch_size // 2)
-
-    points = [
-        (center[0] - shift, center[1] - shift),
-        (center[0] + shift, center[1] + shift),
-        (center[0] + shift, center[1] - shift),
-        (center[0] - shift, center[1] + shift),
-    ]
-
-    for point in points:
-        if (
-            cv2.pointPolygonTest(contour, tuple(np.array(point).astype(float)), False)
-            >= 0
-        ):
-            return True
-    return False
 
 
 def get_model_weight_memory(model) -> float:
@@ -292,21 +204,91 @@ def get_wsi_llava_weights():
     return file_path
 
 
-def get_slide_grids(coords: np.ndarray, patch_stride: int) -> int:
+def get_pathclip() -> str:
     """
-    Computes the parameter slide_ngrids for prov-gigapath so that RAM memory doesn't crash
-    :param coords: Array of pixel coordinates (shape [N,2])
-    :param patch_stride: The stride at which patches where extracted
+    Downloads jamessyx/pathclip weights, and returns path where it is stored.
+    Requires previous login to huggingface
+    :returns: Path to weights
+    :rtype: str
     """
-    # Start at 0,0
-    coords_min = coords.min(axis=0)
-    normalized_coords = coords - coords_min
 
-    # Convert pixels to grid indices
-    grid_coords = np.floor(normalized_coords / patch_stride)
+    file_path = hf_hub_download(
+        repo_id=MODEL_DICT["pathclip"],
+        filename="pathclip-base.pt",
+        repo_type="model",
+        revision=HASH_DICT["pathclip"],
+    )
 
-    # 224 if max index is smaller than 224 to stay consistent with pre-training. (CenterCrop(224))
-    return int(max(224, grid_coords.max().item() + 1))
+    return file_path
+
+
+def get_biomedclip() -> str:
+    """
+    Downloads microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224 weights, and returns path where it is stored.
+    Requires previous login to huggingface
+    :returns: Path to weights
+    :rtype: str
+    """
+
+    if "biomedclip" not in _MODEL_CONFIGS:
+        # Configure BioMedCLIP to work as a local model first
+        file_path = hf_hub_download(
+            repo_id=MODEL_DICT["biomedclip"],
+            filename="open_clip_config.json",
+            repo_type="model",
+            revision=HASH_DICT["biomedclip"],
+        )
+
+        with open(file_path, "r") as f:
+            config = json.load(f)
+            model_cfg = config["model_cfg"]
+
+        _MODEL_CONFIGS["biomedclip"] = model_cfg
+
+    file_path = hf_hub_download(
+        repo_id=MODEL_DICT["biomedclip"],
+        filename="open_clip_pytorch_model.bin",
+        repo_type="model",
+        revision=HASH_DICT["biomedclip"],
+    )
+
+    return file_path
+
+
+def get_quiltnet() -> str:
+    """
+    Downloads wisdomik/QuiltNet-B-32, and returns path where it is stored.
+    Requires previous login to huggingface
+    :returns: Path to weights
+    :rtype: str
+    """
+
+    file_path = hf_hub_download(
+        repo_id=MODEL_DICT["quiltnet"],
+        filename="open_clip_pytorch_model.bin",
+        repo_type="model",
+        revision=HASH_DICT["quiltnet"],
+    )
+
+    return file_path
+
+
+def get_pathor1() -> str:
+    """
+    Downloads WenchuanZhang/Patho-CLIP-L, and returns path where it is stored.
+    Requires previous login to huggingface
+    :returns: Path to weights
+    :rtype: str
+    """
+
+    file_path = hf_hub_download(
+        repo_id=MODEL_DICT["pathor1"],
+        filename="Patho-CLIP-L.pt",
+        repo_type="model",
+        revision=HASH_DICT["pathor1"],
+    )
+
+    return file_path
 
 
 def exclude_dimensions(data: np.ndarray, dims_to_remove: Iterable[int]) -> np.ndarray:

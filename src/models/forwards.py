@@ -49,6 +49,26 @@ def get_plip_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.
 
 @torch.no_grad
 @torch.inference_mode
+def get_clip_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.ndarray:
+    """
+    Generates patch embeddings from open_clip models (PathCLIP, BioMedCLIP, QuiltNet, PathoR1), since they share methods.
+    The embedding is returned as a numpy array
+
+    :param vision_encoder: The vision_encoder
+    :param patch: The patch, as a torch.Tensor
+    :param device: Device
+    :type patch: torch.Tensor
+    :type device: str
+
+    :return: The embedding of patches.
+    :rtype: np.ndarray
+    """
+    patch = patch.to(device)
+    return vision_encoder.encode_image(patch).cpu().numpy()
+
+
+@torch.no_grad
+@torch.inference_mode
 def get_conchv1_patch_embeddings(vision_encoder, patch, device):
     """
     Generates the CONCHv1 patch embeddings.
@@ -221,6 +241,29 @@ def get_plip_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
 
 @torch.no_grad
 @torch.inference_mode
+def get_clip_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
+    """
+    Generates the text embedding for open_clip models (PathCLIP, BioMedCLIP, QuiltNet, PathoR1), since they share methods
+    The embedding is returned as a numpy array
+
+    **kwargs are:
+    - input_ids: torch.Tensor
+
+    :param text_encoder: The text_encoder, we assume is a PLIP instance.
+    :param input_ids: The tokenized report.
+    :param device: Device
+
+    :type input_ids: torch.Tensor
+    :type device: str
+    :return: The embedding of the report computed by PLIP
+    :rtype: np.ndarray
+    """
+    input_ids = kwargs.get("input_ids")
+    return text_encoder.encode_text(input_ids).cpu().numpy()
+
+
+@torch.no_grad
+@torch.inference_mode
 def get_conchv1_text_embeddings(text_encoder, **kwargs):
     """
     Generates the text embedding using the CONCHv1 model.
@@ -279,10 +322,9 @@ def get_prism_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
     :rtype: np.ndarray
     """
     input_ids = kwargs.get("input_ids")
-    device = kwargs.get("device")
 
-    dummy_image_latents = torch.zeros((1, 1, 2560), device=device)
-    dummy_mask = torch.ones((1, 1), device=device, dtype=torch.bool)
+    dummy_image_latents = torch.zeros((1, 1, 2560), device=text_encoder.device)
+    dummy_mask = torch.ones((1, 1), device=text_encoder.device, dtype=torch.bool)
     # Pass through the text decoder
     decoder_out = text_encoder(
         input_ids=input_ids, tile_embeddings=dummy_image_latents, tile_mask=dummy_mask
@@ -465,6 +507,29 @@ def plip_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
         truncation=True,
         return_tensors="pt",
     ).to(device)
+
+
+@torch.no_grad
+@torch.inference_mode
+def clip_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
+    """
+    Tokenizes a text for open_clip models (PathCLIP, BioMedCLIP, QuiltNet, PathoR1), since they share methods
+
+    :param text: The text to tokenize
+    :param tokenizer: The tokenizer
+    :param device: Device
+    :type text: str
+    :type device: str
+
+    :return: tokenized_text
+    :rtype: dict[str, torch.Tensor]
+    """
+
+    return {
+        "input_ids": tokenizer(
+            text,
+        ).to(device)
+    }
 
 
 @torch.no_grad

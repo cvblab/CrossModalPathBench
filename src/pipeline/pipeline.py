@@ -1,6 +1,6 @@
 import os
 from tqdm_loggable.auto import tqdm
-from typing import List
+from typing import List, Optional
 
 from collections.abc import Iterable
 import shutil
@@ -18,6 +18,10 @@ from config.config import (
     MODEL_DICT,
     NO_TEXT_EMBEDDING,
     MISSING_REPORT_VALUE,
+    PATCH_MODELS,
+    SLIDE_MODELS,
+    REPORT_MODELS,
+    SPECIAL_CASE_MODELS,
 )
 
 
@@ -45,45 +49,58 @@ class Pipeline:
         models_to_use: Iterable[str],
         pipeline_store_path: str,
         patch_sizes: Iterable[int],
-        device: str,
-        tcga_wsi_report_dataframe: str = None,
-        wsi_directories: Iterable[str] = None,
-        report_dataframe: str = None,
-        patch_batch_size: int = 32,
-        enable_observability: bool = False,
-        exporter_port: int = 9090,
+        devices: str,
+        tcga_wsi_report_dataframe: Optional[str] = None,
+        wsi_directories: Optional[Iterable[str]] = None,
+        report_dataframe: Optional[str] = None,
+        patch_batch_size: Optional[int] = 32,
+        enable_observability: Optional[bool] = False,
+        exporter_port: Optional[bool] = 9090,
         **kwargs,
     ):
         """
-        Constructor of class Pipeline, a wrapper that implements generating embeddings and storing them.
-        1.- Embeds the WSIs downloaded via API calls to GDC, and the associated report (skips if None is passed).
-        2.- Embeds WSIs stored in wsi_directories (skips if None is passed).
-        3.- Embeds reports given in report_dataframe (skips if None is passed).
+        Constructor of class Pipeline, a wrapper that implements generating embeddings and storing them. \n
+        TCGA - Embeds the WSIs downloaded via API calls to GDC, and the associated report (skips if None is passed).\n
+        WSI_DIRECTORY- Embeds WSIs stored in wsi_directories (skips if None is passed).\n
+        REPORT_DATAFRAME- Embeds standalone reports given in report_dataframe (skips if None is passed).\n
 
         :param models_to_use: Iterable containing strings, which are the names of the models which we will use to extract embeddings.
-        :param store_path: Path to store the embeddings (recommended absolute path). If path doesn't exist, it will create it
-        :param patch_sizes: Iterable of ints representing the patch_size.
+        :param pipeline_store_path: Path to store the embeddings (recommended absolute path). If path doesn't exist, it will create it
+        :param patch_sizes: Iterable of ints which are the patch_sizes.
         :param device: Device.
-        :param tcga_wsi_report_dataframe: Path to a DataFrame containing two columns: 1.- 'slide_id' which are TCGA slide ids, 2.- 'report' the associated report of the slide.
+        :param tcga_wsi_report_dataframe: Path to a DataFrame necessarily containing two columns: 1.- 'slide_id' which are TCGA slide ids, 2.- 'report' the associated report of the slide.
         the columns must necessarily exist, and the rest will not be used.
-        :param wsi_directories: Directories where raw WSIs are stored.
-        :param report_dataframe: Path to a DataFrame containing two columns: 1.- 'report_id' which is the ID of the report, the Embedder will use the ID to store the embedding, so make
+        :param wsi_directories: Iterable of directories where raw WSIs are stored.
+        :param report_dataframe: Path to a DataFrame necessarily containing two columns: 1.- 'report_id' which is the ID of the report, the Pipeline will use the ID to store the embedding, so make
         sure they are unique. 2.- 'report' The raw report text sequence. The columns must necessarily exist, and the rest will not be used.
-        :param batch_size: Batch size.
-        :param enable_observability: Whether enable observability tools (Grafana).
+        :param force_patching_at_20x: If the pipeline detects a slide is at 40x this will set downsample to 2 to ensure patching at 20x.
+        :param slide_batch_size: How many slides to download from GDC as a batch.
+        :param max_workers: How many parallel workers to download from GDC.
+        :param max_retries: How many maximum retries in case a download from GDC fails.
+        :param patch_batch_size: Batch size to feed the models.
+        :param enable_observability: Whether enable observability tools (Prometheus).
+        :param exporter_port: Port to which Prometheus will export metrics (only if enable_observability = True). If you run this inside a container remember to map the ports
 
         :type models_to_use: Iterable[str]
-        :type store_path: str | pathlib.PosixPath
+        :type pipeline_store_path: str | pathlib.PosixPath
         :type patch_sizes: Iterable[int]
         :type device: str
-        :type tcga_wsi_report_dataframe: str
-        :type wsi_directories: Iterable[str | pathlib.PosixPath]
-        :type report_dataframe: str
-        :type batch_size: int
-        :type enable_observability: bool
+        :type tcga_wsi_report_dataframe: Optional[str] = None
+        :type wsi_directories: Optional[Iterable[str | pathlib.PosixPath]] = None
+        :type report_dataframe: Optional[str] = None
+        :type force_patching_at_20x: Optional[bool] = False
+        :type slide_batch_size: Optional[int] = 8
+        :type max_workers: Optional[int] = 2
+        :type max_retries: Optional[int] = 10
+        :type patch_batch_size: Optional[int] = 32
+        :type enable_observability: Optional[bool] = False
+        :type exporter_port: Optional[int] = 9091
         """
 
         # Attributes
+        self.models_to_use = models_to_use
+        self.store_path = pipeline_store_path
+
         self.tcga_wsi_report_dataframe = (
             prepare_csv(tcga_wsi_report_dataframe)
             if tcga_wsi_report_dataframe is not None
@@ -95,9 +112,6 @@ class Pipeline:
             prepare_csv(report_dataframe) if report_dataframe is not None else None
         )
 
-        self.models_to_use = models_to_use
-        self.store_path = pipeline_store_path
-
         # Slides Downloaded from TCGA are temporarily stored here
         self.pipeline_temp_path = "/pipeline_temp"
 
@@ -106,7 +120,7 @@ class Pipeline:
         self.force_patching_at_20x = kwargs.get("force_patching_at_20x", False)
         self.slide_batch_size = kwargs.get("slide_batch_size", 8)
         self.max_workers = kwargs.get("max_workers", 2)
-        self.device = device
+        self.device = devices
 
         # Arguments for GDCWrapper
         self.max_retries = kwargs.get("max_retries", 10)
@@ -191,58 +205,56 @@ class Pipeline:
             # e.g. 256x256
             patch_str = str(patch_size) + "x" + str(patch_size)
 
+            # Make directory for coords
             os.makedirs(
                 os.path.join(self.store_path, "coords", patch_str), exist_ok=True
             )
 
+            # Make folder for patch models
             for model in [
-                "virchow",
-                "conchv1",
-                "conchv1_5",
-                "plip",
-                "keep",
-                "musk",
-                "gigapath_patch",
-                "histgen_dino",
+                model for model in self.models_to_use if model in PATCH_MODELS
             ]:
                 os.makedirs(
                     os.path.join(self.store_path, "patch_embeddings", model, patch_str),
                     exist_ok=True,
                 )
 
-            # Make folders for TITAN, PRISM and Gigapath separately
-            for model in ["titan", "gigapath_slide"]:
+            # Make folders for slide models
+            for model in [
+                model for model in self.models_to_use if model in SLIDE_MODELS
+            ]:
                 os.makedirs(
                     os.path.join(self.store_path, "slide_embeddings", model, patch_str),
                     exist_ok=True,
                 )
 
-            # For PRISM, we save two things, the embeddings and the latents
-            os.makedirs(
-                os.path.join(
-                    self.store_path,
-                    "slide_embeddings",
-                    "prism",
-                    "slide_embedding",
-                    patch_str,
-                ),
-                exist_ok=True,
-            )
+            # Special cases, linear search is fine since there are few models
+            for model in self.models_to_use:
+                try:
+                    dir_list = SPECIAL_CASE_MODELS[model]
+                except KeyError:
+                    pass  # noqa
 
-            # Special case: We test if different patch size affect Prism's text report
-            os.makedirs(
-                os.path.join(self.store_path, "report_embeddings", "prism", patch_str),
-                exist_ok=True,
-            )
+                for folder, name in dir_list:
+                    if folder == "report_embeddings":
+                        os.makedirs(
+                            os.path.join(self.store_path, folder, name),
+                            exist_ok=True,
+                        )
+                    else:
+                        os.makedirs(
+                            os.path.join(self.store_path, folder, name, patch_str),
+                            exist_ok=True,
+                        )
 
-        # Report (text) embeddings, PRISM is a special case handled before
-        for model in ["titan", "keep", "musk", "conchv1", "plip"]:
+        # Make folders for models that take text
+        for model in [model for model in self.models_to_use if model in REPORT_MODELS]:
             os.makedirs(
                 os.path.join(self.store_path, "report_embeddings", model),
                 exist_ok=True,
             )
 
-        # Temporary directory
+        # Temporary directory for TCGA slides
         os.makedirs(
             os.path.join(self.pipeline_temp_path),
             exist_ok=True,
@@ -250,16 +262,16 @@ class Pipeline:
 
         return
 
-    def embed_img(self, vision_encoder, patch: torch.Tensor, device: str):
-
+    def embed_img(self, vision_encoder, patches: torch.Tensor, device: str):
+        """Extract embeddings of a batch of patches"""
         return self.img_embedding_function(
-            vision_encoder=vision_encoder, patch=patch, device=device
+            vision_encoder=vision_encoder, patch=patches, device=device
         )
 
     def embed_report(
         self, model_name: str, text_encoder, tokenizer, text: str, device: str
     ):
-
+        """Extract text embedding of a report"""
         if model_name == "titan" or model_name == "prism":
             # We process them separately
             return None
@@ -296,6 +308,16 @@ class Pipeline:
             self.img_embedding_function = model_forwards.get_plip_patch_embeddings
             self.tokenizing_function = model_forwards.plip_tokenize
             self.report_embedding_function = model_forwards.get_plip_text_embeddings
+
+        elif (
+            model_name == "pathclip"
+            or model_name == "biomedclip"
+            or model_name == "quiltnet"
+            or model_name == "pathor1"
+        ):
+            self.img_embedding_function = model_forwards.get_clip_patch_embeddings
+            self.tokenizing_function = model_forwards.clip_tokenize
+            self.report_embedding_function = model_forwards.get_clip_text_embeddings
 
         elif model_name == "conchv1":
             self.img_embedding_function = model_forwards.get_conchv1_patch_embeddings

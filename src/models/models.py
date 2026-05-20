@@ -13,6 +13,10 @@ from config.config import (
 from config.config import (
     KEEP_TRANSFORMS,
     PLIP_TRANSFORMS,
+    PATHCLIP_TRANSFORMS,
+    BIOMEDCLIP_TRANSFORMS,
+    QUILTNET_TRANSFORMS,
+    PATHOR1_TRANSFORMS,
     VIRCHOW_TRANSFORMS,
     CONCHV1_TRANSFORMS,
     CONCHV1_5_TRANSFORMS,
@@ -39,6 +43,8 @@ from transformers import (
     AutoModelForImageTextToText,
 )
 from torchvision.transforms import transforms
+
+import open_clip
 
 import timm
 from timm.layers import SwiGLUPacked
@@ -164,6 +170,42 @@ def load_model(model_name: str, device: str) -> Tuple[Any, transforms, Any, Any]
         tokenizer = CLIPProcessor.from_pretrained(
             MODEL_DICT[model_name], revision=HASH_DICT[model_name]
         )
+
+    elif model_name == "pathclip":
+        vision_encoder, _, _ = open_clip.create_model_and_transforms(
+            "ViT-B-16", pretrained=utils.get_pathclip(), force_quick_gelu=True
+        )
+        img_transforms = PATHCLIP_TRANSFORMS
+
+        text_encoder = vision_encoder
+        tokenizer = open_clip.get_tokenizer("ViT-B-16")
+
+    elif model_name == "biomedclip":
+        vision_encoder, _ = open_clip.create_model_from_pretrained(
+            model_name, pretrained=utils.get_biomedclip()
+        )
+        img_transforms = BIOMEDCLIP_TRANSFORMS
+
+        text_encoder = vision_encoder
+        tokenizer = open_clip.get_tokenizer(model_name)
+
+    elif model_name == "quiltnet":
+        vision_encoder, _ = open_clip.create_model_from_pretrained(
+            "ViT-B-32", pretrained=utils.get_quiltnet()
+        )
+        img_transforms = QUILTNET_TRANSFORMS
+
+        text_encoder = vision_encoder
+        tokenizer = open_clip.get_tokenizer("ViT-B-32")
+
+    elif model_name == "pathor1":
+        vision_encoder, _ = open_clip.create_model_from_pretrained(
+            "ViT-L-14", pretrained=utils.get_pathor1()
+        )
+        img_transforms = PATHOR1_TRANSFORMS
+
+        text_encoder = vision_encoder
+        tokenizer = open_clip.get_tokenizer("ViT-L-14")
 
     elif model_name == "conchv1":
         vision_encoder, _ = create_model_from_pretrained(

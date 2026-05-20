@@ -28,6 +28,10 @@ GDC_TIMEOUT = 60
 # Commit hashes of the HF Repos (CWE-494)
 KEEP_HASH = "28a25d95cc6ba27a7e6fab3f144e13dbafd8b21e"
 PLIP_HASH = "67ade53ddd32195868f422585f72698ef5d15094"
+PATHCLIP_HASH = "1b5a57a5126d134b936dcc0b3b288bdcd630ab8c"
+BIOMEDCLIP_HASH = "9f341de24bfb00180f1b847274256e9b65a3a32e"
+QUILTNET_HASH = "8ce77289ce35a90b2f1db1137dfa4bc2df175e33"
+PATHOR1_HASH = "8c9d18432daa80f211dbcfcfcb40af42b9d1b9b7"
 VIRCHOW_HASH = "19eebc84ae33e79f1b2d866e6ff90ae50e522f9a"
 CONCHv1_HASH = "f9ca9f877171a28ade80228fb195ac5d79003357"
 TITAN_CONCH_HASH = "dac6773d9961cfc75503440676ff157a2c6e8d2e"
@@ -42,6 +46,10 @@ MEDGEMMA_HASH = "91850547d9f0b2fdd21aa7c5f4f3d1a8a52c243b"
 HASH_DICT = {
     "keep": KEEP_HASH,
     "plip": PLIP_HASH,
+    "pathclip": PATHCLIP_HASH,
+    "biomedclip": BIOMEDCLIP_HASH,
+    "quiltnet": QUILTNET_HASH,
+    "pathor1": PATHOR1_HASH,
     "conchv1": CONCHv1_HASH,
     "conchv1_5": TITAN_CONCH_HASH,
     "virchow": VIRCHOW_HASH,
@@ -60,6 +68,10 @@ HASH_DICT = {
 # References for the models
 KEEP_REFERENCE = "Astaxanthin/KEEP"
 PLIP_REFERENCE = "vinid/plip"
+PATHCLIP_REFERENCE = "jamessyx/pathclip"
+BIOMEDCLIP_REFERENCE = "microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224"
+QUILTNET_REFERENCE = "wisdomik/QuiltNet-B-32"
+PATHOR1_REFERENCE = "WenchuanZhang/Patho-CLIP-L"
 CONCHV1_REFERENCE = "hf_hub:MahmoodLab/conch"
 TITAN_CONCH_REFERENCE = "MahmoodLab/TITAN"
 VIRCHOW_REFERENCE = f"hf_hub:paige-ai/Virchow@{VIRCHOW_HASH}"
@@ -80,6 +92,10 @@ if not os.path.exists(HISTGEN_PATH):
 MODEL_DICT = {
     "keep": KEEP_REFERENCE,
     "plip": PLIP_REFERENCE,
+    "pathclip": PATHCLIP_REFERENCE,
+    "biomedclip": BIOMEDCLIP_REFERENCE,
+    "quiltnet": QUILTNET_REFERENCE,
+    "pathor1": PATHOR1_REFERENCE,
     "conchv1": CONCHV1_REFERENCE,
     "conchv1_5": TITAN_CONCH_REFERENCE,
     "virchow": VIRCHOW_REFERENCE,
@@ -97,11 +113,15 @@ MODEL_DICT = {
 MP_MODELS = [
     "keep",
     "plip",
+    "pathclip",
+    "biomedclip",
+    "quiltnet",
+    "pathor1",
     "conchv1",
     "conchv1_5",
-    "conch_titan",
+    "conchv1_5-titan",
     "virchow",
-    "virchow_prism",
+    "virchow-prism",
     "gigapath",
     "musk",
     "histgen_dino",
@@ -118,6 +138,48 @@ NO_TEXT_EMBEDDING = [
     "histgen_dino",
 ]
 
+PATCH_MODELS = [
+    "virchow",
+    "conchv1",
+    "conchv1_5",
+    "plip",
+    "pathclip",
+    "biomedclip",
+    "quiltnet",
+    "pathor1",
+    "keep",
+    "musk",
+    "gigapath_patch",
+    "histgen_dino",
+]
+
+SLIDE_MODELS = ["titan", "prism", "gigapath_slide"]
+
+REPORT_MODELS = [
+    "titan",
+    "keep",
+    "musk",
+    "conchv1",
+    "plip",
+    "pathclip",
+    "biomedclip",
+    "quiltnet",
+    "pathor1",
+]
+
+SPECIAL_CASE_MODELS = {
+    "gigapath": [("slide_embeddings", "gigapath")],
+    "conchv1_5-titan": [
+        ("patch_embeddings", "conchv1_5"),
+        ("slide_embeddings", "titan"),
+        ("report_embeddings", "titan"),
+    ],
+    "virchow-prism": [
+        ("patch_embeddings", "virchow"),
+        ("slide_embeddings", "prism"),
+        ("report_embeddings", "prism"),
+    ],
+}
 MISSING_REPORT_VALUE = "unknown"
 
 # Tokenizers Max Length
@@ -170,6 +232,12 @@ PLIP_TRANSFORMS = transforms.Compose(
         ),
     ]
 )
+
+PATHCLIP_TRANSFORMS = PLIP_TRANSFORMS
+BIOMEDCLIP_TRANSFORMS = PLIP_TRANSFORMS
+QUILTNET_TRANSFORMS = PLIP_TRANSFORMS
+PATHOR1_TRANSFORMS = PLIP_TRANSFORMS
+
 
 VIRCHOW_TRANSFORMS = transforms.Compose(
     [
@@ -273,6 +341,10 @@ MEDGEMMA_MAX_PATCHES = 125
 MODEL_PRIORITY = {
     "keep": 0,
     "plip": 0,
+    "pathclip": 0,
+    "biomedclip": 0,
+    "quiltnet": 0,
+    "pathor1": 0,
     "conchv1": 0,
     "conchv1_5": 0,
     "virchow": 0,
@@ -453,7 +525,7 @@ class MultiProcPipelineSettings(PipelineSettings):
     @field_validator("models_to_use")
     @classmethod
     def parse_models(cls, models_to_use: List[str]) -> List[str]:
-        # keep, conch_titan, virchow_prism, gigapath, musk
+
         # Remove whitespace and lowercase, to avoid case sensitive errors
         models_to_use = [model.strip().lower() for model in models_to_use]
 
@@ -468,10 +540,10 @@ class MultiProcPipelineSettings(PipelineSettings):
                 )
 
         # Remove duplicates
-        if "conch" in models_to_use and "conch_titan" in models_to_use:
-            models_to_use.remove("conch")
+        if "conchv1_5" in models_to_use and "conchv1_5-titan" in models_to_use:
+            models_to_use.remove("conchv1_5")
 
-        if "virchow" in models_to_use and "virchow_prism" in models_to_use:
+        if "virchow" in models_to_use and "virchow-prism" in models_to_use:
             models_to_use.remove("virchow")
 
         # Remove models that are not implemented to extract embeddings
