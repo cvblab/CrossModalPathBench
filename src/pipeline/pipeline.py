@@ -1,6 +1,7 @@
 import os
 from tqdm_loggable.auto import tqdm
-from typing import List, Optional
+from typing import Optional
+from pprint import pformat
 
 from collections.abc import Iterable
 import shutil
@@ -118,9 +119,15 @@ class Pipeline:
         self.patch_sizes = patch_sizes
         self.patch_batch_size = patch_batch_size
         self.force_patching_at_20x = kwargs.get("force_patching_at_20x", False)
+        self.force_downsample = kwargs.get("force_downsample", -1)
         self.slide_batch_size = kwargs.get("slide_batch_size", 8)
         self.max_workers = kwargs.get("max_workers", 2)
-        self.device = devices
+        self.device = devices[0]  # For the sequential pipeline we only use 1 device
+
+        # Model kwargs
+        self.model_kwargs = {"musk_retrieval": kwargs.get("musk_retrieval", False)}
+
+        logging.info(f"Model Kwargs: \n {pformat(self.model_kwargs)}")
 
         # Arguments for GDCWrapper
         self.max_retries = kwargs.get("max_retries", 10)
@@ -233,7 +240,7 @@ class Pipeline:
                 try:
                     dir_list = SPECIAL_CASE_MODELS[model]
                 except KeyError:
-                    pass  # noqa
+                    continue  # noqa
 
                 for folder, name in dir_list:
                     if folder == "report_embeddings":
@@ -265,7 +272,10 @@ class Pipeline:
     def embed_img(self, vision_encoder, patches: torch.Tensor, device: str):
         """Extract embeddings of a batch of patches"""
         return self.img_embedding_function(
-            vision_encoder=vision_encoder, patch=patches, device=device
+            vision_encoder=vision_encoder,
+            patch=patches,
+            device=device,
+            **self.model_kwargs,
         )
 
     def embed_report(
@@ -384,7 +394,7 @@ class Pipeline:
         text_encoder,
         tokenizer,
         report: str,
-        patch_str: List[str],
+        patch_str: str,
         slide_id: str,
         device: str,
     ):
@@ -400,7 +410,7 @@ class Pipeline:
                         self.store_path,
                         "patch_embeddings",
                         "virchow",
-                        patch_str[0],
+                        patch_str,
                         slide_id + ".npy",
                     )
                 )
@@ -417,37 +427,33 @@ class Pipeline:
                     self.store_path,
                     "slide_embeddings",
                     "prism",
-                    "slide_embedding",
-                    patch_str[0],
+                    patch_str,
                     slide_id,
                 ),
                 arr=slide_embedding,
             )
 
         if text_encoder is not None:
-            # Loop over the patch_str
-            for p_str in patch_str:
-                # Tokenize
-                tokenized_text = self.tokenizing_function(report, tokenizer, device)
+            # Tokenize
+            tokenized_text = self.tokenizing_function(report, tokenizer, device)
 
-                # Get report embedding, it's kind of a special case from PRISM, where we manually set kwargs
-                report_embedding = self.report_embedding_function(
-                    text_encoder,
-                    input_ids=tokenized_text["input_ids"],
-                    device=device,
-                )
+            # Get report embedding, it's kind of a special case from PRISM, where we manually set kwargs
+            report_embedding = self.report_embedding_function(
+                text_encoder,
+                input_ids=tokenized_text["input_ids"],
+                device=device,
+            )
 
-                # Save report
-                np.save(
-                    file=os.path.join(
-                        self.store_path,
-                        "report_embeddings",
-                        "prism",
-                        p_str,
-                        slide_id,
-                    ),
-                    arr=report_embedding,
-                )
+            # Save report
+            np.save(
+                file=os.path.join(
+                    self.store_path,
+                    "report_embeddings",
+                    "prism",
+                    slide_id,
+                ),
+                arr=report_embedding,
+            )
 
         return
 
@@ -690,6 +696,7 @@ class Pipeline:
                             patch_size=patch_size,
                             img_transforms=img_transforms,
                             force_patching_at_20x=self.force_patching_at_20x,
+                            force_downsample=self.force_downsample,
                         )
 
                         logging.info(
@@ -703,7 +710,7 @@ class Pipeline:
                                 text_encoder,
                                 tokenizer,
                                 report,
-                                [patch_str],
+                                patch_str,
                                 slide_id,
                                 self.device,
                             )
@@ -835,6 +842,7 @@ class Pipeline:
                             patch_size=patch_size,
                             img_transforms=img_transforms,
                             force_patching_at_20x=self.force_patching_at_20x,
+                            force_downsample=self.force_downsample,
                         )
 
                         # e.g. 256x256
@@ -864,7 +872,7 @@ class Pipeline:
                                 None,
                                 None,
                                 None,
-                                [patch_str],
+                                patch_str,
                                 ".".join(wsi_path.split(".")[:-1]),
                                 self.device,
                             )
@@ -988,10 +996,7 @@ class Pipeline:
                             text_encoder,
                             tokenizer,
                             report,
-                            [
-                                f"{patch_size}x{patch_size}"
-                                for patch_size in self.patch_sizes
-                            ],
+                            None,
                             report_id,
                             self.device,
                         )

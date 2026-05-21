@@ -157,6 +157,7 @@ SLIDE_MODELS = ["titan", "prism", "gigapath_slide"]
 
 REPORT_MODELS = [
     "titan",
+    "prism",
     "keep",
     "musk",
     "conchv1",
@@ -397,6 +398,13 @@ class PipelineSettings(BaseSettings):
     force_patching_at_20x: Optional[bool] = Field(
         default=False, alias="FORCE_PATCHING_AT_20X"
     )
+
+    force_downsample: Optional[int] = Field(
+        default=-1, alias="FORCE_DOWNSAMPLE"
+    )  # Manually set a downsample, if set, ignores force_patching_at_20x
+
+    # Model kwargs
+    musk_retrieval: Optional[bool] = Field(default=False, alias="MUSK_RETRIEVAL")
 
     # Arguments for GDCWrapper
     max_retries: Optional[int] = Field(default=10, alias="MAX_RETRIES")

@@ -40,6 +40,7 @@ class MultiProcessPipeline(Pipeline):
         model_name: str,
         receiver_queue: torch_mp.Queue,
         sender_queue: torch_mp.Queue,
+        **model_kwargs,
     ):
         """Function to process models that are patch_encoder only"""
 
@@ -79,7 +80,9 @@ class MultiProcessPipeline(Pipeline):
 
                 # Transform to tensor and forward
                 batch = patch_encoder_img_transforms(batch)
-                patch_embeddings = img_embedding_function(patch_encoder, batch, device)
+                patch_embeddings = img_embedding_function(
+                    patch_encoder, batch, device, **model_kwargs
+                )
                 patch_embedding_list.append(patch_embeddings)
 
         return
@@ -90,6 +93,7 @@ class MultiProcessPipeline(Pipeline):
         model_name: str,
         receiver_queue: torch_mp.Queue,
         sender_queue: torch_mp.Queue,
+        **model_kwargs,
     ):
         """
         Function to process models that are patch_encoders & text_encoders.
@@ -145,7 +149,9 @@ class MultiProcessPipeline(Pipeline):
 
                 # Transform to tensor and forward
                 batch = img_transforms(batch)
-                patch_embeddings = img_embedding_function(vision_encoder, batch, device)
+                patch_embeddings = img_embedding_function(
+                    vision_encoder, batch, device, **model_kwargs
+                )
                 patch_embedding_list.append(patch_embeddings)
         return
 
@@ -155,6 +161,7 @@ class MultiProcessPipeline(Pipeline):
         model_names: str,
         receiver_queue: torch_mp.Queue,
         sender_queue: torch_mp.Queue,
+        **model_kwargs,
     ):
         """
         Function to process models that are patch_encoders & text_encoders. Along with their slide_encoders
@@ -247,7 +254,7 @@ class MultiProcessPipeline(Pipeline):
                     # Transform to tensor and forward
                     batch = patch_encoder_img_transforms(batch)
                     patch_embeddings = patch_encoder_img_embedding_function(
-                        patch_encoder, batch, device
+                        patch_encoder, batch, device, **model_kwargs
                     )
                     patch_embedding_list.append(patch_embeddings)
 
@@ -262,7 +269,10 @@ class MultiProcessPipeline(Pipeline):
 
     @staticmethod
     def process_gigapath(
-        device: str, receiver_queue: torch_mp.Queue, sender_queue: torch_mp.Queue
+        device: str,
+        receiver_queue: torch_mp.Queue,
+        sender_queue: torch_mp.Queue,
+        **model_kwargs,
     ):
         # Load models
         gigapath_patch, gigapath_img_transforms, _, _ = model_utils.load_model(
@@ -306,7 +316,7 @@ class MultiProcessPipeline(Pipeline):
                 # GIGAPATH_PATCH: Transform to tensor and forward
                 batch = gigapath_img_transforms(batch)
                 patch_embeddings = model_forwards.get_gigapath_patch_embeddings(
-                    gigapath_patch, batch, device
+                    gigapath_patch, batch, device, **model_kwargs
                 )
                 patch_embedding_list.append(patch_embeddings)
 
@@ -402,6 +412,7 @@ class MultiProcessPipeline(Pipeline):
                         wsi_path=wsi_path,
                         patch_size=patch_size,
                         force_patching_at_20x=self.force_patching_at_20x,
+                        force_downsample=self.force_downsample,
                     )
 
                     # Get patches, and send
@@ -610,6 +621,7 @@ class MultiProcessPipeline(Pipeline):
                         wsi_path=os.path.join(directory, wsi_path),
                         patch_size=patch_size,
                         force_patching_at_20x=self.force_patching_at_20x,
+                        force_downsample=self.force_downsample,
                     )
 
                     # Get patches, and send
@@ -853,6 +865,7 @@ class MultiProcessPipeline(Pipeline):
                         self.sender_queues_dict[model],
                         self.receive_queues_dict[model],
                     ),
+                    kwargs=self.model_kwargs,
                 )
 
             elif model == "conchv1_5-titan" or model == "virchow-prism":
@@ -864,6 +877,7 @@ class MultiProcessPipeline(Pipeline):
                         self.sender_queues_dict[model],
                         self.receive_queues_dict[model],
                     ),
+                    kwargs=self.model_kwargs,
                 )
 
             elif model == "gigapath":
@@ -874,6 +888,7 @@ class MultiProcessPipeline(Pipeline):
                         self.sender_queues_dict[model],
                         self.receive_queues_dict[model],
                     ),
+                    kwargs=self.model_kwargs,
                 )
 
             else:
@@ -885,6 +900,7 @@ class MultiProcessPipeline(Pipeline):
                         self.sender_queues_dict[model],
                         self.receive_queues_dict[model],
                     ),
+                    kwargs=self.model_kwargs,
                 )
 
             p.start()

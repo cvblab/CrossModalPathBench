@@ -11,7 +11,9 @@ from conch.open_clip_custom import tokenize as conch_v1_tokenize
 
 @torch.no_grad
 @torch.inference_mode
-def get_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.ndarray:
+def get_patch_embeddings(
+    vision_encoder, patch: Tensor, device: str, **kwargs
+) -> np.ndarray:
     """
     Generates the patch embedding.
     The embedding is returned as a numpy array
@@ -30,7 +32,9 @@ def get_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.ndarr
 
 @torch.no_grad
 @torch.inference_mode
-def get_plip_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.ndarray:
+def get_plip_patch_embeddings(
+    vision_encoder, patch: Tensor, device: str, **kwargs
+) -> np.ndarray:
     """
     Generates the plip embedding.
     The embedding is returned as a numpy array
@@ -49,7 +53,9 @@ def get_plip_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.
 
 @torch.no_grad
 @torch.inference_mode
-def get_clip_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.ndarray:
+def get_clip_patch_embeddings(
+    vision_encoder, patch: Tensor, device: str, **kwargs
+) -> np.ndarray:
     """
     Generates patch embeddings from open_clip models (PathCLIP, BioMedCLIP, QuiltNet, PathoR1), since they share methods.
     The embedding is returned as a numpy array
@@ -69,7 +75,7 @@ def get_clip_patch_embeddings(vision_encoder, patch: Tensor, device: str) -> np.
 
 @torch.no_grad
 @torch.inference_mode
-def get_conchv1_patch_embeddings(vision_encoder, patch, device):
+def get_conchv1_patch_embeddings(vision_encoder, patch, device, **kwargs):
     """
     Generates the CONCHv1 patch embeddings.
     The embedding is returned as a numpy array
@@ -94,7 +100,7 @@ def get_conchv1_patch_embeddings(vision_encoder, patch, device):
 @torch.no_grad
 @torch.inference_mode
 def get_virchow_patch_embeddings(
-    vision_encoder, patch: torch.Tensor, device: str
+    vision_encoder, patch: torch.Tensor, device: str, **kwargs
 ) -> np.ndarray:
     """
     Generates the patch embeddings using virchow2
@@ -124,7 +130,7 @@ def get_virchow_patch_embeddings(
 @torch.no_grad
 @torch.inference_mode
 def get_musk_patch_embeddings(
-    vision_encoder, patch: torch.Tensor, device: str
+    vision_encoder, patch: torch.Tensor, device: str, **kwargs
 ) -> np.ndarray:
     """
     Generates the text embeddings using MUSK
@@ -138,11 +144,12 @@ def get_musk_patch_embeddings(
     :return: The embedding of patches.
     :rtype: np.ndarray
     """
+    musk_retrieval = kwargs.get("musk_retrieval", False)
 
     # Taken from official MUSK repo
     embedding = vision_encoder(
         image=patch.to(device),
-        with_head=True,
+        with_head=musk_retrieval,
         out_norm=False,  # We want to keep the original embedding
         ms_aug=False,
         return_global=True,
@@ -154,7 +161,7 @@ def get_musk_patch_embeddings(
 @torch.no_grad
 @torch.inference_mode
 def get_gigapath_patch_embeddings(
-    vision_encoder, patch: torch.Tensor, device: str
+    vision_encoder, patch: torch.Tensor, device: str, **kwargs
 ) -> np.ndarray:
     """
     Generates the patch embedding using the prov-gigapath model.

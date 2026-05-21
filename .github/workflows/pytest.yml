@@ -1,0 +1,28 @@
+name: Pytest checks
+run-name: Running pytest on ${{ github.actor }} push
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+jobs:
+  Pytests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6.0.1
+
+      - name: Install uv dependency manager
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version-file: ".python-version"
+          enable-cache: true
+
+      - name: Verify Python version
+        run: uv run python --version
+
+      - name: Check can import dependencies
+        run: |
+          uv run --frozen pytest tests/test_imports.py -v -s

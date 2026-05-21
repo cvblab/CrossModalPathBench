@@ -14,6 +14,11 @@ List of available models. More to description to follow.
 ### Patch Encoder - Embedding Extraction
 - [x] KEEP
 - [x] PLIP
+- [x] PathCLIP
+- [x] BioMedCLIP
+- [x] QuiltNet
+- [x] Patho-R1
+- [x] PLIP
 - [x] CONCHv1
 - [x] CONCHv1.5
 - [x] Virchow
@@ -29,6 +34,10 @@ List of available models. More to description to follow.
 ### Text Encoder - Report embedding extraction
 - [x] KEEP
 - [x] PLIP
+- [x] PathCLIP
+- [x] BioMedCLIP
+- [x] QuiltNet
+- [x] Patho-R1
 - [x] CONCHv1
 - [x] PRISM
 - [x] TITAN

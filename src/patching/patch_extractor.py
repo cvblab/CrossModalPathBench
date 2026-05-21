@@ -1,5 +1,5 @@
 import numpy as np
-from typing import Tuple, Iterator, Any
+from typing import Tuple, Iterator, Any, Optional
 from PIL.Image import Image
 import logging
 from pathlib import PosixPath
@@ -18,7 +18,8 @@ class PatchExtractor:
         wsi_path: str | PosixPath,
         patch_size: int,
         img_transforms: transforms = MaybeToTensor(),
-        force_patching_at_20x: bool = False,
+        force_patching_at_20x: Optional[bool] = False,
+        force_downsample: Optional[int] = -1,
     ):
         """
         Constructor method for PatchExtractor
@@ -86,6 +87,9 @@ class PatchExtractor:
         except Exception as e:
             logging.error(f"Error at PatchExtractor - {e}")
             return
+
+        if force_downsample != -1:
+            self.patch_params["custom_downsample"] = force_downsample
 
         return
 
