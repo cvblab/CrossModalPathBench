@@ -17,6 +17,10 @@ INPUT_SHAPES = {
     "keep": (1, 3, 224, 224),
     "virchow": (1, 3, 224, 224),
     "plip": (1, 3, 224, 224),
+    "pathclip": (1, 3, 224, 224),
+    "biomedclip": (1, 3, 224, 224),
+    "quiltnet": (1, 3, 224, 224),
+    "pathor1": (1, 3, 224, 224),
     "conchv1": (1, 3, 448, 448),
     "conchv1_5": (1, 3, 448, 448),
     "gigapath_patch": (1, 3, 224, 224),
@@ -31,6 +35,10 @@ VISION_OUTPUT_SHAPES = {
     "keep": (1, 768),
     "virchow": (1, 2560),
     "plip": (1, 512),
+    "pathclip": (1, 512),
+    "biomedclip": (1, 512),
+    "quiltnet": (1, 512),
+    "pathor1": (1, 512),
     "conchv1": (1, 512),
     "conchv1_5": (1, 768),
     "gigapath_patch": (1, 1536),
@@ -44,6 +52,10 @@ VISION_OUTPUT_SHAPES = {
 TEXT_OUTPUT_SHAPES = {
     "keep": (1, 768),
     "plip": (1, 512),
+    "pathclip": (1, 512),
+    "biomedclip": (1, 512),
+    "quiltnet": (1, 512),
+    "pathor1": (1, 512),
     "conchv1": (1, 512),
     "titan": (1, 768),
     "prism": (1, 5120),
@@ -96,6 +108,19 @@ def test_model(model_name):
         )
         text_output = model_forwards.get_plip_text_embeddings(
             text_encoder, **model_forwards.plip_tokenize("Test text", tokenizer, device)
+        )
+
+    elif (
+        model_name == "pathclip"
+        or model_name == "biomedclip"
+        or model_name == "quiltnet"
+        or model_name == "pathor1"
+    ):
+        vision_output = model_forwards.get_clip_patch_embeddings(
+            vision_encoder, random_patch, device
+        )
+        text_output = model_forwards.get_clip_text_embeddings(
+            text_encoder, **model_forwards.clip_tokenize("Test text", tokenizer, device)
         )
 
     elif model_name == "conchv1":

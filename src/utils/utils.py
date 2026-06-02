@@ -1,12 +1,13 @@
 import os
 import hashlib
 import json
-from typing import Iterable
+from typing import Iterable, Union
 
 from config.config import MODEL_DICT, HASH_DICT
 
 import numpy as np
 import pyvips
+import torch
 
 from huggingface_hub import hf_hub_download, snapshot_download
 from open_clip.factory import _MODEL_CONFIGS
@@ -291,17 +292,59 @@ def get_pathor1() -> str:
     return file_path
 
 
-def exclude_dimensions(data: np.ndarray, dims_to_remove: Iterable[int]) -> np.ndarray:
+def exclude_dimensions(
+    data: Union[np.ndarray, torch.Tensor], dims_to_remove: Iterable[int]
+) -> np.ndarray:
     """
     Removes specific dimensions from the embedding data
 
     :param data: np.ndarray of shape [N, D]
     :param dims_to_remove: List of dimensions to drop
 
-    :type data: np.ndarray
+    :type data: Union[np.ndarray, torch.Tensor]
     :type dims_to_remove: Iterable[int]
 
-    :return: Reduced np.ndarray of shape [N, D - len(dims_to_remove)]
+    :return: Reduced np.ndarray or torch.Tensor of shape [N, D - len(dims_to_remove)]
     """
+    if isinstance(data, torch.Tensor):
+        total_dims = data.shape[1]
+
+        # Create a boolean mask of dimensions to keep
+        # (Using a set makes the 'not in' lookup O(1) instead of O(N))
+        dims_set = set(dims_to_remove)
+        keep_dims = [d for d in range(total_dims) if d not in dims_set]
+
+        # Slice the tensor and enforce memory contiguity via .contiguous()
+        return data[:, keep_dims].contiguous()
     # FAISS needs the array to be contiguous in memory
-    return np.ascontiguousarray(np.delete(data, dims_to_remove, axis=1))
+    elif isinstance(data, np.ndarray):
+        return np.ascontiguousarray(np.delete(data, dims_to_remove, axis=1))
+
+
+def keep_dimensions(
+    data: Union[np.ndarray, torch.Tensor], dims_to_keep: Iterable[int]
+) -> np.ndarray:
+    """
+    Keeps specific dimensions from the embedding data and removes everything else
+
+    :param data: np.ndarray of shape [N, D]
+    :param dims_to_keep: List of dimensions to keep
+
+    :type data: Union[np.ndarray, torch.Tensor]
+    :type dims_to_keep: Iterable[int]
+
+    :return: Reduced np.ndarray or torch.Tensor of shape [N, len(dims_to_keep)]
+    """
+
+    if isinstance(data, torch.Tensor):
+        total_dims = data.shape[1]
+
+        # Create a boolean mask of dimensions to keep
+        dims_set = set(dims_to_keep)
+        keep_dims = [d for d in range(total_dims) if d in dims_set]
+
+        # Slice the tensor and enforce memory contiguity via .contiguous()
+        return data[:, keep_dims].contiguous()
+    # FAISS needs the array to be contiguous in memory
+    elif isinstance(data, np.ndarray):
+        return np.ascontiguousarray(data[:, dims_to_keep])

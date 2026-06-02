@@ -1,7 +1,6 @@
 import torch
 from torch import Tensor
 import numpy as np
-from typing import Tuple
 
 from config.config import TOKENIZER_MAX_LENGTH, MUSK_TOKENIZER_MAX_LENGTH
 
@@ -320,7 +319,6 @@ def get_prism_text_embeddings(text_encoder, **kwargs) -> np.ndarray:
 
     :param text_encoder: The text_encoder, we assume is a PRISM instance.
     :param input_ids: The tokenized report.
-    :param patch_embeddings: Patch embeddings extracted with VIRCHOW
 
     **kwargs are:
     - input_ids: torch.Tensor
@@ -417,7 +415,7 @@ def get_titan_slide_embedding(
 @torch.inference_mode
 def get_prism_slide_embedding(
     vision_encoder, device: str, patch_embeddings: torch.Tensor
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> np.ndarray:
     """
     Computes slide embeddings with PRISM. \n
     WARNING: This returns the embedding without the project for cross-modal retrieval
@@ -430,7 +428,7 @@ def get_prism_slide_embedding(
     :type patch_embeddings: torch.Tensor
 
     :return: The embedding of slide computed by PRISM, and the image latents, to extract a text embedding
-    :rtype: Tuple[np.ndarray, np.ndarray]
+    :rtype: np.ndarray
     """
     patch_embeddings = patch_embeddings.to(device).unsqueeze(0)
     with torch.autocast("cuda", torch.float16):
@@ -623,6 +621,8 @@ def musk_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
 
 
 # ---------------------=| Retrieval |=---------------------------
+@torch.no_grad
+@torch.inference_mode
 def get_retrieval_titan_slide_embedding(
     vision_encoder, slide_embedding: torch.Tensor, device: str
 ) -> np.ndarray:
@@ -645,6 +645,8 @@ def get_retrieval_titan_slide_embedding(
     return slide_embedding.squeeze(0).cpu().numpy()
 
 
+@torch.no_grad
+@torch.inference_mode
 def get_retrieval_prism_slide_embedding(
     vision_encoder, slide_embedding: torch.Tensor, device: str
 ) -> np.ndarray:

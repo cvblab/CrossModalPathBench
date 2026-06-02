@@ -381,10 +381,28 @@ class MultiProcessPipeline(Pipeline):
                     self.pipeline_temp_path, slide_uuid, slide_id + ".svs"
                 )
 
-                # TODO: Why does this sometimes throw an error?
+                # In rare cases, the slide_id at the dataframe is in lowercase but GDC downloads the file and puts the name in uppercase (and vice-versa)
+                # In case wsi_path doesn't match we grab it directly from the temp folder
                 if not os.path.exists(wsi_path):
-                    logging.error(f"Unexpected path {wsi_path}, skipping")
-                    continue
+                    files = [
+                        elem
+                        for elem in os.listdir(
+                            os.path.join(self.pipeline_temp_path, slide_uuid)
+                        )
+                        if elem.endswith(".svs")
+                    ]
+
+                    # This in theory shouldn't be empty, but just in case.
+                    if len(files) == 0:
+                        logging.error(
+                            f"{wsi_path} does not exist and wasn't found inside {self.pipeline_temp_path}, skipping"
+                        )
+                        continue
+
+                    real_slide_id = files[0]
+                    wsi_path = os.path.join(
+                        self.pipeline_temp_path, slide_uuid, real_slide_id
+                    )
 
                 # Generate patches and put them in queue
                 for patch_size in tqdm(

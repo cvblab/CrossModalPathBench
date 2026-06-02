@@ -85,7 +85,7 @@ MEDGEMMA_REFERENCE = "google/medgemma-1.5-4b-it"
 HISTGEN_PATH = os.environ.get("HISTGEN_PATH")
 if HISTGEN_PATH is None:
     print("WARNING: HISTGEN_PATH variable is not set.", file=sys.stderr)
-if not os.path.exists(HISTGEN_PATH):
+elif not os.path.exists(HISTGEN_PATH):
     print("WARNING: HISTGEN_PATH does not exist.", file=sys.stderr)
 
 # Model dictionary

@@ -1,14 +1,14 @@
-from typing import Tuple, Optional, Iterable, Union
+from typing import Tuple, Optional, Iterable, Union, List
 import os
-
-from src.utils.utils import exclude_dimensions, get_top_dimensions
+from safetensors.torch import save_file as safetensors_save_file
+from safetensors import safe_open as safetensors_safe_open
+from src.utils.utils import exclude_dimensions, keep_dimensions
 
 import numpy as np
 
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 from sklearn.metrics.pairwise import cosine_similarity
-from sklearn.neighbors import NearestNeighbors
 from sklearn.metrics import recall_score
 from sklearn.metrics import ConfusionMatrixDisplay
 
@@ -17,6 +17,8 @@ from matplotlib.legend_handler import HandlerTuple
 from matplotlib.colors import LinearSegmentedColormap
 
 import torch
+import torch.nn.functional as F
+
 import faiss
 from captum.attr import IntegratedGradients
 from tqdm_loggable.auto import tqdm
@@ -29,7 +31,10 @@ class FeatureAnalyzer:
         img_labels: np.ndarray,
         text_embeddings: torch.Tensor,
         text_labels: np.ndarray,
-        plots_path: Optional[str] = "./plots",
+        device: Optional[str],
+        plots_path: Optional[str] = None,
+        export_path: Optional[str] = None,
+        load_attr_path: Optional[str] = None,
     ):
         """
         Constructor method of FeatureAnalyzer
@@ -38,25 +43,40 @@ class FeatureAnalyzer:
         :param img_labels: Image labels, a numpy array of shape [N]
         :param text_embeddings: Text embeddings, a tensor of shape [N_text, D] (number of texts, embedding dimension)
         :param text_labels: Text labels, a numpy array of shape [N]
-        :param plots_path: Path where plots with be stored (defaults to ./plots)
+        :param device: Device
+        :param plots_path: Path where plots will be stored
+        :param export_path: Path where computations will be exported.
+        :param load_attr_path: Path to pre-computed attributions, in case you already have them to avoid re-computing.
 
         :type img_embeddings: torch.Tensor
+        :type img_labels: np.ndarray
         :type text_embeddings: torch.Tensor
+        :type text_labels: np.ndarray
+        :type device: str
         :type plots_path: str
+        :type export_path: str
+        :type load_attr_path: str
         """
 
         # Image and text have the same dimension
         self.num_imgs = img_embeddings.shape[0]
         self.num_text = text_embeddings.shape[0]
         self.dims = img_embeddings.shape[-1]
+        self.device = device
 
         # Image embeddings and index
-        self.img_embeddings = img_embeddings
+        # In case we forget to pass embeddings as tensors
+        if isinstance(img_embeddings, np.ndarray):
+            img_embeddings = torch.from_numpy(img_embeddings)
+        self.img_embeddings = img_embeddings.to(device)
         self.img_labels = img_labels
         self.img_index = faiss.IndexFlatIP(self.dims)
 
         # Text embeddings and index
-        self.text_embeddings = text_embeddings
+        # In case we forget to pass embeddings as tensors
+        if isinstance(text_embeddings, np.ndarray):
+            text_embeddings = torch.from_numpy(text_embeddings)
+        self.text_embeddings = text_embeddings.to(device)
         self.text_labels = text_labels
         self.text_index = faiss.IndexFlatIP(self.dims)
 
@@ -69,14 +89,14 @@ class FeatureAnalyzer:
         )
 
         # Add to indexes, and ensure type
-        self.img_index.add(self.img_embeddings.numpy().astype(np.float32))
-        self.text_index.add(self.text_embeddings.numpy().astype(np.float32))
+        self.img_index.add(self.img_embeddings.cpu().numpy().astype(np.float32))
+        self.text_index.add(self.text_embeddings.cpu().numpy().astype(np.float32))
 
         # Similarity matrix
         self.similarity_matrix = None
 
         # ContrastiveWrapper for captum
-        self.model = ContrastiveWrapper()
+        self.model = ContrastiveWrapper().to(device)
         self.ig = IntegratedGradients(self.model)
 
         # Attributions
@@ -116,7 +136,32 @@ class FeatureAnalyzer:
             None,
         )
 
+        # Top Dimensions
         self.top_dimensions_computed = False
+        self.i2t_pos_idx, self.i2t_neg_idx, self.i2t_net_idx, self.i2t_abs_idx = (
+            None,
+            None,
+            None,
+            None,
+        )
+        self.t2i_pos_idx, self.t2i_neg_idx, self.t2i_net_idx, self.t2i_abs_idx = (
+            None,
+            None,
+            None,
+            None,
+        )
+        (
+            self.class_aware_i2t_pos_idx,
+            self.class_aware_i2t_neg_idx,
+            self.class_aware_i2t_net_idx,
+            self.class_aware_i2t_abs_idx,
+        ) = None, None, None, None
+        (
+            self.class_aware_t2i_pos_idx,
+            self.class_aware_t2i_neg_idx,
+            self.class_aware_t2i_net_idx,
+            self.class_aware_t2i_abs_idx,
+        ) = None, None, None, None
 
         # PCA reduced embeddings
         self.pca_computed = False
@@ -125,9 +170,74 @@ class FeatureAnalyzer:
         self.img_cumulative_var, self.text_cumulative_var = None, None
         self.img_n_95, self.text_n_95 = None, None
 
-        # Save the directory where the plots go
+        # Make the directories where everything will be saved
         self.plots_path = plots_path
-        os.makedirs(plots_path, exist_ok=True)
+        if self.plots_path is not None:
+            os.makedirs(self.plots_path, exist_ok=True)
+
+        # Save the directory where everything will be saved
+        self.export_path = export_path
+
+        self.load_attr_path = load_attr_path
+        if self.load_attr_path is not None and os.path.exists(self.load_attr_path):
+            self._load_attributions()
+
+        return
+
+    def _load_attributions(self) -> None:
+        attrs = {}
+        with safetensors_safe_open(
+            self.load_attr_path, framework="pt", device=self.device
+        ) as f:
+            for k in f.keys():
+                tensor = f.get_tensor(k)
+                attrs[k] = tensor.item() if "computed" in k else tensor
+
+        # Update class attributes
+        self.__dict__.update(attrs)
+
+        return
+
+    def export_feature_analyzer(self) -> None:
+        """
+        Saves everything computed into the specified save_path
+        """
+        if not self.attributions_computed:
+            self.compute_attributions()
+
+        if not self.top_dimensions_computed:
+            self.compute_top_dimensions()
+
+        # Get attributions and dimensions, we filter since the attributes we want to save have "i2t" or "t2i" in the name
+        export_dict = {
+            k: torch.from_numpy(v.copy()) if isinstance(v, np.ndarray) else v
+            for k, v in self.__dict__.items()
+            if "i2t" in k or "t2i" in k
+        }
+
+        # Add control variables
+        export_dict["top_dimensions_computed"] = torch.tensor(
+            self.top_dimensions_computed, dtype=torch.bool
+        )
+        export_dict["attributions_computed"] = torch.tensor(
+            self.attributions_computed, dtype=torch.bool
+        )
+        export_dict["class_aware_attributions_computed"] = torch.tensor(
+            self.class_aware_attributions_computed, dtype=torch.bool
+        )
+        export_dict["sign_attributions_computed"] = torch.tensor(
+            self.sign_attributions_computed, dtype=torch.bool
+        )
+        export_dict["class_aware_sign_attributions_computed"] = torch.tensor(
+            self.class_aware_sign_attributions_computed, dtype=torch.bool
+        )
+
+        if self.export_path is not None:
+            if not self.export_path.endswith(".safetensors"):
+                self.export_path += ".safetensors"
+
+            safetensors_save_file(tensors=export_dict, filename=self.export_path)
+
         return
 
     def compute_similaity_matrix(self) -> None:
@@ -137,7 +247,7 @@ class FeatureAnalyzer:
         Text similarity by columns
         """
         self.similarity_matrix = cosine_similarity(
-            self.img_embeddings, self.text_embeddings
+            self.img_embeddings.cpu().numpy(), self.text_embeddings.cpu().numpy()
         )
         return
 
@@ -195,7 +305,7 @@ class FeatureAnalyzer:
         :rtype: torch.Tensor
         """
         # Find the hard negative in the text index
-        _, indices = self.text_index.search(query_img.detach().numpy(), k=2)
+        _, indices = self.text_index.search(query_img.detach().cpu().numpy(), k=2)
 
         # If the top result is the ground truth, then the second result is our hard negative
         hard_neg_idx = indices[0][1] if indices[0][0] == query_idx else indices[0][0]
@@ -205,7 +315,7 @@ class FeatureAnalyzer:
         attributions = self.ig.attribute(
             inputs=query_img,
             additional_forward_args=(ground_truth_txt, hard_neg_txt),
-            n_steps=50,  # Number of integration steps
+            n_steps=100,  # Number of integration steps
         )
 
         return attributions
@@ -225,7 +335,7 @@ class FeatureAnalyzer:
         :rtype: torch.Tensor
         """
         # Find the hard negative in the img index
-        _, indices = self.img_index.search(query_text.detach().numpy(), k=2)
+        _, indices = self.img_index.search(query_text.detach().cpu().numpy(), k=2)
 
         # If the top result is the ground truth, then the second result is our hard negative
         hard_neg_idx = indices[0][1] if indices[0][0] == query_idx else indices[0][0]
@@ -235,7 +345,7 @@ class FeatureAnalyzer:
         attributions = self.ig.attribute(
             inputs=query_text,
             additional_forward_args=(ground_truth_img, hard_neg_img),
-            n_steps=50,  # Number of integration steps
+            n_steps=100,  # Number of integration steps
         )
 
         return attributions
@@ -268,7 +378,7 @@ class FeatureAnalyzer:
         attributions = self.ig.attribute(
             inputs=query_img,
             additional_forward_args=(ground_truth_txt, hard_neg_txt),
-            n_steps=50,  # Number of integration steps
+            n_steps=100,  # Number of integration steps
         )
 
         return attributions
@@ -301,7 +411,7 @@ class FeatureAnalyzer:
         attributions = self.ig.attribute(
             inputs=query_text,
             additional_forward_args=(ground_truth_img, hard_neg_img),
-            n_steps=50,  # Number of integration steps
+            n_steps=100,  # Number of integration steps
         )
 
         return attributions
@@ -511,35 +621,68 @@ class FeatureAnalyzer:
             t2i_attributions, dim=0
         ).detach()
 
-    def get_attributions(self) -> dict[str, torch.Tensor]:
+    def get_attributions(self, logic: str = "all") -> dict[str, torch.Tensor]:
         """
         Returns raw, positive, negative, net and absolute attribution for I2T and T2I in a dictionary
 
         :returns: i2t_attributions, i2t_pos_attributions, i2t_neg_attributions, i2t_net_attributions, i2t_abs_attributions, t2i_attributions, t2i_pos_attributions, t2i_neg_attributions, t2i_net_attributions, t2i_abs_attributions
         :rtype: dict[str, torch.Tensor]
         """
-        return {
-            "i2t_attributions": self.i2t_attributions,
-            "i2t_pos_attributions": self.i2t_pos_attributions,
-            "i2t_neg_attributions": self.i2t_neg_attributions,
-            "i2t_net_attributions": self.i2t_net_attributions,
-            "i2t_abs_attributions": self.i2t_abs_attributions,
-            "t2i_attributions": self.t2i_attributions,
-            "t2i_pos_attributions": self.t2i_pos_attributions,
-            "t2i_neg_attributions": self.t2i_neg_attributions,
-            "t2i_net_attributions": self.t2i_net_attributions,
-            "t2i_abs_attributions": self.t2i_abs_attributions,
-            "class_aware_i2t_attributions": self.class_aware_i2t_attributions,
-            "class_aware_i2t_pos_attributions": self.class_aware_i2t_pos_attributions,
-            "class_aware_i2t_neg_attributions": self.class_aware_i2t_neg_attributions,
-            "class_aware_i2t_net_attributions": self.class_aware_i2t_net_attributions,
-            "class_aware_i2t_abs_attributions": self.class_aware_i2t_abs_attributions,
-            "class_aware_t2i_attributions": self.class_aware_t2i_attributions,
-            "class_aware_t2i_pos_attributions": self.class_aware_t2i_pos_attributions,
-            "class_aware_t2i_neg_attributions": self.class_aware_t2i_neg_attributions,
-            "class_aware_t2i_net_attributions": self.class_aware_t2i_net_attributions,
-            "class_aware_t2i_abs_attributions": self.class_aware_t2i_abs_attributions,
-        }
+
+        if logic not in ["naive", "class_aware", "all"]:
+            logic = "all"
+
+        if logic == "naive":
+            return {
+                "i2t_attributions": self.i2t_attributions,
+                "i2t_pos_attributions": self.i2t_pos_attributions,
+                "i2t_neg_attributions": self.i2t_neg_attributions,
+                "i2t_net_attributions": self.i2t_net_attributions,
+                "i2t_abs_attributions": self.i2t_abs_attributions,
+                "t2i_attributions": self.t2i_attributions,
+                "t2i_pos_attributions": self.t2i_pos_attributions,
+                "t2i_neg_attributions": self.t2i_neg_attributions,
+                "t2i_net_attributions": self.t2i_net_attributions,
+                "t2i_abs_attributions": self.t2i_abs_attributions,
+            }
+
+        elif logic == "class_aware":
+            return {
+                "class_aware_i2t_attributions": self.class_aware_i2t_attributions,
+                "class_aware_i2t_pos_attributions": self.class_aware_i2t_pos_attributions,
+                "class_aware_i2t_neg_attributions": self.class_aware_i2t_neg_attributions,
+                "class_aware_i2t_net_attributions": self.class_aware_i2t_net_attributions,
+                "class_aware_i2t_abs_attributions": self.class_aware_i2t_abs_attributions,
+                "class_aware_t2i_attributions": self.class_aware_t2i_attributions,
+                "class_aware_t2i_pos_attributions": self.class_aware_t2i_pos_attributions,
+                "class_aware_t2i_neg_attributions": self.class_aware_t2i_neg_attributions,
+                "class_aware_t2i_net_attributions": self.class_aware_t2i_net_attributions,
+                "class_aware_t2i_abs_attributions": self.class_aware_t2i_abs_attributions,
+            }
+
+        elif logic == "all":
+            return {
+                "i2t_attributions": self.i2t_attributions,
+                "i2t_pos_attributions": self.i2t_pos_attributions,
+                "i2t_neg_attributions": self.i2t_neg_attributions,
+                "i2t_net_attributions": self.i2t_net_attributions,
+                "i2t_abs_attributions": self.i2t_abs_attributions,
+                "t2i_attributions": self.t2i_attributions,
+                "t2i_pos_attributions": self.t2i_pos_attributions,
+                "t2i_neg_attributions": self.t2i_neg_attributions,
+                "t2i_net_attributions": self.t2i_net_attributions,
+                "t2i_abs_attributions": self.t2i_abs_attributions,
+                "class_aware_i2t_attributions": self.class_aware_i2t_attributions,
+                "class_aware_i2t_pos_attributions": self.class_aware_i2t_pos_attributions,
+                "class_aware_i2t_neg_attributions": self.class_aware_i2t_neg_attributions,
+                "class_aware_i2t_net_attributions": self.class_aware_i2t_net_attributions,
+                "class_aware_i2t_abs_attributions": self.class_aware_i2t_abs_attributions,
+                "class_aware_t2i_attributions": self.class_aware_t2i_attributions,
+                "class_aware_t2i_pos_attributions": self.class_aware_t2i_pos_attributions,
+                "class_aware_t2i_neg_attributions": self.class_aware_t2i_neg_attributions,
+                "class_aware_t2i_net_attributions": self.class_aware_t2i_net_attributions,
+                "class_aware_t2i_abs_attributions": self.class_aware_t2i_abs_attributions,
+            }
 
     def compute_attributions(self) -> None:
         """
@@ -636,6 +779,36 @@ class FeatureAnalyzer:
         self.class_aware_sign_attributions_computed = True
         return
 
+    def _get_contribution_dimensions(
+        self,
+        pos_attr: np.ndarray,
+        neg_attr: np.ndarray,
+        net_attr: np.ndarray,
+        abs_attr: np.ndarray,
+    ):
+        """
+        Returns the indices of the dimensions with most attribution
+
+        :param pos_attr: Positive attribution
+        :param neg_attr: Negative attribution
+        :param net_attr: Net attribution
+        :param abs_attr: Absolute attribution
+
+        :type pos_attr: np.ndarray
+        :type neg_attr: np.ndarray
+        :type net_attr: np.ndarray
+        :type abs_attr: np.ndarray
+        """
+
+        pos_idx = np.argsort(pos_attr)[::-1]
+        neg_idx = np.argsort(
+            neg_attr
+        )  # For negative attributions we want the lowest values first
+        net_idx = np.argsort(net_attr)[::-1]
+        abs_idx = np.argsort(abs_attr)[::-1]
+
+        return pos_idx, neg_idx, net_idx, abs_idx
+
     def compute_top_dimensions(self) -> None:
         """
         Computes and stores the indices of the dimensions sorted by the most contribution
@@ -646,7 +819,7 @@ class FeatureAnalyzer:
 
         # I2T Naive
         self.i2t_pos_idx, self.i2t_neg_idx, self.i2t_net_idx, self.i2t_abs_idx = (
-            get_top_dimensions(
+            self._get_contribution_dimensions(
                 self.i2t_pos_attributions,
                 self.i2t_neg_attributions,
                 self.i2t_net_attributions,
@@ -656,7 +829,7 @@ class FeatureAnalyzer:
 
         # T2I Naive
         self.t2i_pos_idx, self.t2i_neg_idx, self.t2i_net_idx, self.t2i_abs_idx = (
-            get_top_dimensions(
+            self._get_contribution_dimensions(
                 self.t2i_pos_attributions,
                 self.t2i_neg_attributions,
                 self.t2i_net_attributions,
@@ -673,7 +846,7 @@ class FeatureAnalyzer:
             self.class_aware_i2t_neg_idx,
             self.class_aware_i2t_net_idx,
             self.class_aware_i2t_abs_idx,
-        ) = get_top_dimensions(
+        ) = self._get_contribution_dimensions(
             self.class_aware_i2t_pos_attributions,
             self.class_aware_i2t_neg_attributions,
             self.class_aware_i2t_net_attributions,
@@ -686,7 +859,7 @@ class FeatureAnalyzer:
             self.class_aware_t2i_neg_idx,
             self.class_aware_t2i_net_idx,
             self.class_aware_t2i_abs_idx,
-        ) = get_top_dimensions(
+        ) = self._get_contribution_dimensions(
             self.class_aware_t2i_pos_attributions,
             self.class_aware_t2i_neg_attributions,
             self.class_aware_t2i_net_attributions,
@@ -698,6 +871,88 @@ class FeatureAnalyzer:
 
         return
 
+    def get_top_dimensions(self, mode: str, logic: str):
+        """
+        Returns the top dimensions of a given mode and logic
+
+        :raises: ValueError: Invalid mode or logic
+        """
+
+        mode = mode.upper()
+        if mode.upper() not in ["I2I", "I2T", "T2I", "T2T"]:
+            raise ValueError(
+                f"{mode} not recognized, available: {['I2I', 'I2T', 'T2I', 'T2T']}"
+            )
+
+        logic = logic.lower()
+        if logic not in ["naive", "class_aware"]:
+            raise ValueError(
+                f"{logic} not recognized, available {['naive', 'class_aware']}"
+            )
+
+        if not self.top_dimensions_computed:
+            self.compute_top_dimensions()
+
+        # There is no I2I or T2T attributions, therefore we return both I2T and T2I
+        if mode == "I2I" or mode == "T2T":
+            if logic == "naive":
+                return {
+                    "i2t_pos_idx": self.i2t_pos_idx,
+                    "i2t_neg_idx": self.i2t_neg_idx,
+                    "i2t_net_idx": self.i2t_net_idx,
+                    "i2t_abs_idx": self.i2t_abs_idx,
+                    "t2i_pos_idx": self.t2i_pos_idx,
+                    "t2i_neg_idx": self.t2i_neg_idx,
+                    "t2i_net_idx": self.t2i_net_idx,
+                    "t2i_abs_idx": self.t2i_abs_idx,
+                }
+
+            elif logic == "class_aware":
+                return {
+                    "class_aware_i2t_pos_idx": self.class_aware_i2t_pos_idx,
+                    "class_aware_i2t_neg_idx": self.class_aware_i2t_neg_idx,
+                    "class_aware_i2t_net_idx": self.class_aware_i2t_net_idx,
+                    "class_aware_i2t_abs_idx": self.class_aware_i2t_abs_idx,
+                    "class_aware_t2i_pos_idx": self.class_aware_t2i_pos_idx,
+                    "class_aware_t2i_neg_idx": self.class_aware_t2i_neg_idx,
+                    "class_aware_t2i_net_idx": self.class_aware_t2i_net_idx,
+                    "class_aware_t2i_abs_idx": self.class_aware_t2i_abs_idx,
+                }
+
+        elif mode == "I2T":
+            if logic == "naive":
+                return {
+                    "i2t_pos_idx": self.i2t_pos_idx,
+                    "i2t_neg_idx": self.i2t_neg_idx,
+                    "i2t_net_idx": self.i2t_net_idx,
+                    "i2t_abs_idx": self.i2t_abs_idx,
+                }
+
+            elif logic == "class_aware":
+                return {
+                    "class_aware_i2t_pos_idx": self.class_aware_i2t_pos_idx,
+                    "class_aware_i2t_neg_idx": self.class_aware_i2t_neg_idx,
+                    "class_aware_i2t_net_idx": self.class_aware_i2t_net_idx,
+                    "class_aware_i2t_abs_idx": self.class_aware_i2t_abs_idx,
+                }
+
+        elif mode == "T2I":
+            if logic == "naive":
+                return {
+                    "t2i_pos_idx": self.t2i_pos_idx,
+                    "t2i_neg_idx": self.t2i_neg_idx,
+                    "t2i_net_idx": self.t2i_net_idx,
+                    "t2i_abs_idx": self.t2i_abs_idx,
+                }
+
+            elif logic == "class_aware":
+                return {
+                    "class_aware_t2i_pos_idx": self.class_aware_t2i_pos_idx,
+                    "class_aware_t2i_neg_idx": self.class_aware_t2i_neg_idx,
+                    "class_aware_t2i_net_idx": self.class_aware_t2i_net_idx,
+                    "class_aware_t2i_abs_idx": self.class_aware_t2i_abs_idx,
+                }
+
     def pca_analysis(self):
         """
         Computes PCA on the image and text embeddings, but does not transform
@@ -707,8 +962,8 @@ class FeatureAnalyzer:
         self.text_pca = PCA()
 
         # Fit PCA
-        self.img_pca.fit(self.img_embeddings.numpy())
-        self.text_pca.fit(self.text_embeddings.numpy())
+        self.img_pca.fit(self.img_embeddings.cpu().numpy())
+        self.text_pca.fit(self.text_embeddings.cpu().numpy())
 
         # Get Individual Explained Variance per Component
         self.img_exp_var = self.img_pca.explained_variance_ratio_
@@ -1089,7 +1344,7 @@ class FeatureAnalyzer:
         data_subset, labels_subset = [], []
         for unique_label in unique_labels:
             mask = labels == unique_label
-            masked_data = embeddings[mask]
+            masked_data = embeddings[mask].cpu()
 
             # How many samples in that class
             n_available = len(masked_data)
@@ -1171,8 +1426,8 @@ class FeatureAnalyzer:
         img_data_subset, text_data_subset, labels_subset = [], [], []
         for unique_label in unique_labels:
             mask = self.img_labels == unique_label
-            img_masked_data = self.img_embeddings[mask]
-            text_masked_data = self.text_embeddings[mask]
+            img_masked_data = self.img_embeddings[mask].cpu()
+            text_masked_data = self.text_embeddings[mask].cpu()
 
             # How many samples in that class
             n_available = len(img_masked_data)
@@ -1248,7 +1503,7 @@ class FeatureAnalyzer:
         plt.legend(
             handles=legend_handles,
             labels=legend_labels,
-            title="Classes (● Image, ▲ Text)",
+            title="Classes ($\\bullet$ Image, $\\blacktriangle$ Text)",
             handler_map={tuple: HandlerTuple(ndivide=None)},
             bbox_to_anchor=(1.05, 1),
             loc="upper left",
@@ -1269,6 +1524,7 @@ class FeatureAnalyzer:
         file_name: str,
         title: str = "Ablated Embedding Space",
         metadata: Optional[str] = "",
+        filter_labels: Optional[Iterable[str]] = None,
         n_samples_per_class: Optional[int] = 100,
         top_dimensions: Optional[Union[int, Iterable[int]]] = [
             1,
@@ -1287,6 +1543,7 @@ class FeatureAnalyzer:
 
         :param modality: The modality to plot
         :param logic: Which attributions to use (naive, class_aware)
+        :param filter_labels: List of labels that will only be plotted.
         :param file_name: Name of the file to save
         :param title: Title to put on the plot
         :param metadata: Things to add to the title
@@ -1295,6 +1552,7 @@ class FeatureAnalyzer:
 
         :type modality: str
         :type logic: str
+        :type filter_labels: Optional[Iterable[str]]
         :type file_name: str
         :type title: str
         :type n_samples_per_class: int
@@ -1366,10 +1624,15 @@ class FeatureAnalyzer:
 
         # Subsample to prevent the plot from looking like a Jackson Pollock painting
         unique_labels = np.unique(labels)
+
+        # Keep only the unique labels that are also in the filter list
+        if filter_labels is not None:
+            unique_labels = [label for label in unique_labels if label in filter_labels]
+
         data_subset, labels_subset = [], []
         for unique_label in unique_labels:
             mask = labels == unique_label
-            masked_data = embeddings[mask]
+            masked_data = embeddings[mask].cpu()
 
             # How many samples in that class
             n_available = len(masked_data)
@@ -1491,8 +1754,8 @@ class FeatureAnalyzer:
         img_data_subset, text_data_subset, labels_subset = [], [], []
         for unique_label in unique_labels:
             mask = self.img_labels == unique_label
-            img_masked_data = self.img_embeddings[mask]
-            text_masked_data = self.text_embeddings[mask]
+            img_masked_data = self.img_embeddings[mask].cpu()
+            text_masked_data = self.text_embeddings[mask].cpu()
 
             # How many samples in that class
             n_available = len(img_masked_data)
@@ -1555,7 +1818,11 @@ class FeatureAnalyzer:
 
         # Now, we remove dimensions from the embeddings
         for contribution, feature_dims in zip(contribution_type, feature_dims_list):
-            for top_d in top_dimensions:
+            for top_d in tqdm(
+                top_dimensions,
+                desc=f"Computing Multimodal Ablated TSNE for {contribution}",
+                total=len(top_dimensions),
+            ):
                 reduced_embeddings = exclude_dimensions(
                     combined_embeddings, feature_dims[:top_d]
                 )
@@ -1640,522 +1907,831 @@ class FeatureAnalyzer:
 
         return
 
-    def plot_reduced_dims_recall_curve(
-        self, file_name: str, metadata: Optional[str] = ""
-    ):
-        """
-        Computes and plots the evaluation of the Recall@1 score when removing dimensions depending on each feature attribution
-
-        :param file_name: Name of the file to save
-        :param metadata: Things to add to the title
-
-        :type file_name: str
-        :type metadata: str
-        """
-        if not self.top_dimensions_computed:
-            self.compute_top_dimensions()
-
-        for mode in ["I2I", "I2T", "T2I", "T2T"]:
-            # Recall@1
-            knn = NearestNeighbors(n_neighbors=1, metric="cosine")
-
-            if mode == "I2I":
-                target_embeddings = self.img_embeddings
-                src_embeddings = self.img_embeddings
-
-                contribution_type = [
-                    [
-                        "Naive_Positive_Contribution_I2T",
-                        "Naive_Negative_Contribution_I2T",
-                        "Naive_Net_Contribution_I2T",
-                        "Naive_Absolute_Contribution_I2T",
-                        "Class_Aware_Positive_Contribution_I2T",
-                        "Class_Aware_Negative_Contribution_I2T",
-                        "Class_Aware_Net_Contribution_I2T",
-                        "Class_Aware_Absolute_Contribution_I2T",
-                    ],
-                    [
-                        "Naive_Positive_Contribution_T2I",
-                        "Naive_Negative_Contribution_T2I",
-                        "Naive_Net_Contribution_T2I",
-                        "Naive_Absolute_Contribution_T2I",
-                        "Class_Aware_Positive_Contribution_T2I",
-                        "Class_Aware_Negative_Contribution_T2I",
-                        "Class_Aware_Net_Contribution_T2I",
-                        "Class_Aware_Absolute_Contribution_T2I",
-                    ],
-                ]
-
-                feature_dims_to_remove = [
-                    [
-                        self.i2t_pos_idx,
-                        self.i2t_neg_idx,
-                        self.i2t_net_idx,
-                        self.i2t_abs_idx,
-                        self.class_aware_i2t_pos_idx,
-                        self.class_aware_i2t_neg_idx,
-                        self.class_aware_i2t_net_idx,
-                        self.class_aware_i2t_abs_idx,
-                    ],
-                    [
-                        self.t2i_pos_idx,
-                        self.t2i_neg_idx,
-                        self.t2i_net_idx,
-                        self.t2i_abs_idx,
-                        self.class_aware_t2i_pos_idx,
-                        self.class_aware_t2i_neg_idx,
-                        self.class_aware_t2i_net_idx,
-                        self.class_aware_t2i_abs_idx,
-                    ],
-                ]
-
-            elif mode == "I2T":
-                target_embeddings = self.text_embeddings
-                src_embeddings = self.img_embeddings
-
-                contribution_type = [
-                    [
-                        "Naive_Positive_Contribution_I2T",
-                        "Naive_Negative_Contribution_I2T",
-                        "Naive_Net_Contribution_I2T",
-                        "Naive_Absolute_Contribution_I2T",
-                        "Class_Aware_Positive_Contribution_I2T",
-                        "Class_Aware_Negative_Contribution_I2T",
-                        "Class_Aware_Net_Contribution_I2T",
-                        "Class_Aware_Absolute_Contribution_I2T",
-                    ]
-                ]
-
-                feature_dims_to_remove = [
-                    [
-                        self.i2t_pos_idx,
-                        self.i2t_neg_idx,
-                        self.i2t_net_idx,
-                        self.i2t_abs_idx,
-                        self.class_aware_i2t_pos_idx,
-                        self.class_aware_i2t_neg_idx,
-                        self.class_aware_i2t_net_idx,
-                        self.class_aware_i2t_abs_idx,
-                    ],
-                ]
-
-            elif mode == "T2I":
-                target_embeddings = self.img_embeddings
-                src_embeddings = self.text_embeddings
-
-                contribution_type = [
-                    [
-                        "Naive_Positive_Contribution_T2I",
-                        "Naive_Negative_Contribution_T2I",
-                        "Naive_Net_Contribution_T2I",
-                        "Naive_Absolute_Contribution_T2I",
-                        "Class_Aware_Positive_Contribution_T2I",
-                        "Class_Aware_Negative_Contribution_T2I",
-                        "Class_Aware_Net_Contribution_T2I",
-                        "Class_Aware_Absolute_Contribution_T2I",
-                    ]
-                ]
-
-                feature_dims_to_remove = [
-                    [
-                        self.t2i_pos_idx,
-                        self.t2i_neg_idx,
-                        self.t2i_net_idx,
-                        self.t2i_abs_idx,
-                        self.class_aware_t2i_pos_idx,
-                        self.class_aware_t2i_neg_idx,
-                        self.class_aware_t2i_net_idx,
-                        self.class_aware_t2i_abs_idx,
-                    ]
-                ]
-
-            elif mode == "T2T":
-                target_embeddings = self.text_embeddings
-                src_embeddings = self.text_embeddings
-
-                contribution_type = [
-                    [
-                        "Naive_Positive_Contribution_I2T",
-                        "Naive_Negative_Contribution_I2T",
-                        "Naive_Net_Contribution_I2T",
-                        "Naive_Absolute_Contribution_I2T",
-                        "Class_Aware_Positive_Contribution_I2T",
-                        "Class_Aware_Negative_Contribution_I2T",
-                        "Class_Aware_Net_Contribution_I2T",
-                        "Class_Aware_Absolute_Contribution_I2T",
-                    ],
-                    [
-                        "Naive_Positive_Contribution_T2I",
-                        "Naive_Negative_Contribution_T2I",
-                        "Naive_Net_Contribution_T2I",
-                        "Naive_Absolute_Contribution_T2I",
-                        "Class_Aware_Positive_Contribution_T2I",
-                        "Class_Aware_Negative_Contribution_T2I",
-                        "Class_Aware_Net_Contribution_T2I",
-                        "Class_Aware_Absolute_Contribution_T2I",
-                    ],
-                ]
-
-                feature_dims_to_remove = [
-                    [
-                        self.i2t_pos_idx,
-                        self.i2t_neg_idx,
-                        self.i2t_net_idx,
-                        self.i2t_abs_idx,
-                        self.class_aware_i2t_pos_idx,
-                        self.class_aware_i2t_neg_idx,
-                        self.class_aware_i2t_net_idx,
-                        self.class_aware_i2t_abs_idx,
-                    ],
-                    [
-                        self.t2i_pos_idx,
-                        self.t2i_neg_idx,
-                        self.t2i_net_idx,
-                        self.t2i_abs_idx,
-                        self.class_aware_t2i_pos_idx,
-                        self.class_aware_t2i_neg_idx,
-                        self.class_aware_t2i_net_idx,
-                        self.class_aware_t2i_abs_idx,
-                    ],
-                ]
-
-            # Plot recall evaluation for every mode, and remove dimensions according to each ablation logic
-            for contribution_list, feature_dims_list in zip(
-                contribution_type, feature_dims_to_remove
-            ):
-                for contribution, feature_dimensions in zip(
-                    contribution_list, feature_dims_list
-                ):
-                    recall_score_list = []
-                    max_recall, max_idx = 0, 0
-                    for i in tqdm(
-                        range(self.dims),
-                        desc=f"Computing recall on {mode} - {contribution}",
-                    ):
-                        # Remove top i dimensions from data
-                        reduced_target, reduced_src = (
-                            exclude_dimensions(
-                                target_embeddings, feature_dimensions[:i]
-                            ),
-                            exclude_dimensions(src_embeddings, feature_dimensions[:i]),
-                        )
-
-                        # Fit the KNN with the reduced data
-                        # The labels are the same for image and text so it doesn't matter which we use
-                        knn.fit(reduced_target, self.img_labels)
-
-                        # Get neighbors (we get two neighbors, because when we do I2I or T2T the first neighbor is always the anchor)
-                        _, neighbor_indices = knn.kneighbors(
-                            reduced_src, n_neighbors=2, return_distance=True
-                        )
-
-                        # Get recall, take into account that in I2I and T2T we have to skip the first neighbor
-                        # Also, the labels are the same so we just use the images one
-                        if mode == "I2I" or mode == "T2T":
-                            recall = recall_score(
-                                self.img_labels,
-                                self.img_labels[neighbor_indices[:, 1]],
-                                average="micro",
-                            )
-
-                        else:
-                            recall = recall_score(
-                                self.img_labels,
-                                self.img_labels[neighbor_indices[:, 0]],
-                                average="micro",
-                            )
-
-                        recall_score_list.append(recall)
-                        # Keep track of where the recall is maximum (the last position)
-                        if recall >= max_recall:
-                            max_recall = recall
-                            max_idx = i
-
-                    # Make plot
-                    plt.figure(figsize=(12, 7))
-
-                    # Plot maximum recall point and initial recall score (recall with full dims)
-                    plt.axhline(
-                        y=recall_score_list[0],
-                        color="#1b9e77",
-                        linestyle=":",
-                        label=f"Initial score = {recall_score_list[0]:.3f}",
-                    )
-                    plt.axvline(
-                        x=max_idx,
-                        color="#d95f02",
-                        linestyle=":",
-                        label=f"Max score = {max(recall_score_list):.3f} - D{max_idx}",
-                    )
-
-                    # Title and stuff
-                    plt.title(
-                        f"Evolution of Recall ({mode}) when removing {' '.join(contribution.split('_'))} {metadata}"
-                    )
-                    plt.xlabel("Number of removed dimensions")
-                    plt.ylabel("Recall score")
-                    plt.legend()
-
-                    plt.plot(list(range(self.dims)), recall_score_list, color="#7570b3")
-                    plt.tight_layout()
-                    plt.savefig(
-                        os.path.join(
-                            self.plots_path, file_name + f"{mode}_{contribution}.png"
-                        )
-                    )
-                    plt.close()
-
-        return
-
-    def plot_confusion_matrix(
+    def plot_evolution_recall_curve(
         self,
         file_name: str,
-        title: str = "Confusion Matrix",
+        title_per_plot: str = "Evolution of Recall",
         metadata: Optional[str] = "",
-        top_dimensions: Optional[Union[int, Iterable[int]]] = [
-            1,
-            3,
-            5,
-            10,
-            25,
-            50,
-            100,
-            250,
-            500,
-        ],
+        modes: Iterable[str] = ["I2I", "I2T", "T2I", "T2T"],
+        logic: Iterable[str] = ["Naive", "Class_Aware"],
+        attributions: Iterable[str] = ["Positive", "Negative", "Net", "Absolute"],
+        ablation_modes: Iterable[str] = ["exclude", "keep"],
     ) -> None:
         """
-        Plots confusion matrix of I2I, I2T, T2I, T2T for both full and ablated embeddings
+        Computes and plots the evolution of the Recall@1 score when removing or keeping
+        dimensions depending on each feature attribution.
+
+        :param file_name: Prefix of the file name of each plot
+        :param title_per_plot: What will be at the beginning of the title of each plot
+        :param metadata: What will be added next to the title
+        :param modes: Which modes to plot ("I2I", "I2T", "T2I", "T2T")
+        :param logic: Which attribution logic to plot can be more than 1 ("Naive", "Class_Aware")
+        :param attributions: Which attribution to keep or exclude ("Positive", "Negative", "Net", "Absolute")
+        :param ablation_modes: If we want to exclude and/or keep dimensions
         """
         if not self.top_dimensions_computed:
             self.compute_top_dimensions()
+
+        modes = [elem.upper() for elem in modes]
+        logic = [elem.title() for elem in logic]
+        attributions = [elem.title() for elem in attributions]
+        ablation_modes = [elem.lower() for elem in ablation_modes]
+
+        # Helper func to plot one single recall curve
+        def plot_single_curve(
+            recall_score_list: List[float],
+            max_idx: int,
+            is_exclude: bool,
+            title: str,
+            save_name: str,
+            xlabel_word: str,
+        ):
+
+            # Make plot
+            plt.figure(figsize=(12, 7))
+
+            # Plot initial score and max score
+            initial_score = (
+                recall_score_list[0] if is_exclude else recall_score_list[-1]
+            )
+            plt.axhline(
+                y=initial_score,
+                color="#1b9e77",
+                linestyle=":",
+                label=f"Real score = {initial_score:.3f}",
+            )
+            plt.axvline(
+                x=max_idx,
+                color="#d95f02",
+                linestyle=":",
+                label=f"Max score = {recall_score_list[max_idx]:.3f} - D{max_idx}",
+            )
+
+            # Plot rest of stuff
+            plt.title(title)
+            plt.xlabel(f"Number of {xlabel_word} dimensions")
+            plt.ylabel("Recall score")
+            plt.legend()
+            plt.plot(list(range(self.dims)), recall_score_list, color="#7570b3")
+            plt.tight_layout()
+            plt.savefig(os.path.join(self.plots_path, save_name))
+            plt.close()
+
+        # Initialize dictionary to store computed recalls for cross-mode plotting
+        self.recall_dict = {
+            ablation: {m: {} for m in ["I2I", "I2T", "T2I", "T2T"]}
+            for ablation in ablation_modes
+        }
+
+        # Structural Mappings
+        MODE_CONFIGS = {
+            "I2I": {
+                "src": "img_embeddings",
+                "target": "img_embeddings",
+                "directions": ["I2T", "T2I"],
+            },
+            "I2T": {
+                "src": "img_embeddings",
+                "target": "text_embeddings",
+                "directions": ["I2T"],
+            },
+            "T2I": {
+                "src": "text_embeddings",
+                "target": "img_embeddings",
+                "directions": ["T2I"],
+            },
+            "T2T": {
+                "src": "text_embeddings",
+                "target": "text_embeddings",
+                "directions": ["I2T", "T2I"],
+            },
+        }
+        LOGIC_MAP = {"Naive": "", "Class_Aware": "class_aware_"}
+        ATTR_MAP = {
+            "Positive": "pos",
+            "Negative": "neg",
+            "Net": "net",
+            "Absolute": "abs",
+        }
+        COLORS = ["#33a02c", "#1f78b4", "#b2df8a", "#a6cee3"]
+        COLORS_LINES = ["#4D2075", "#EB4022", "#CC5FD3", "#353535"]
+
+        for mode in modes:
+            mode = mode.upper()
+            if mode not in MODE_CONFIGS:
+                continue
+
+            config = MODE_CONFIGS[mode]
+            src_embeddings = getattr(self, config["src"])
+            target_embeddings = getattr(self, config["target"])
+
+            for direction in config["directions"]:
+                dir_lower = direction.lower()
+
+                for log in logic:
+                    for ablation in ablation_modes:
+                        is_exclude = ablation == "exclude"
+                        action_word = "removing" if is_exclude else "keeping"
+                        xlabel_word = "removed" if is_exclude else "kept"
+
+                        recall_score_lists = []
+                        valid_attributions = []
+
+                        for attr in attributions:
+                            contrib_string = f"{log}_{attr}_Contribution_{direction}"
+                            attr_name = (
+                                f"{LOGIC_MAP[log]}{dir_lower}_{ATTR_MAP[attr]}_idx"
+                            )
+                            feature_dimensions = getattr(self, attr_name)
+
+                            recall_score_list = []
+                            max_recall, max_idx = 0, 0
+
+                            # Compute initial dot products
+                            if is_exclude:
+                                dot_products = src_embeddings @ target_embeddings.T
+                                src_norms_sq = torch.sum(
+                                    src_embeddings**2, dim=1, keepdim=True
+                                )
+                                tgt_norms_sq = torch.sum(target_embeddings**2, dim=1)
+                            else:
+                                dot_products = torch.zeros(
+                                    (
+                                        src_embeddings.shape[0],
+                                        target_embeddings.shape[0],
+                                    ),
+                                    device=src_embeddings.device,
+                                    dtype=src_embeddings.dtype,
+                                )
+                                src_norms_sq = torch.zeros(
+                                    (src_embeddings.shape[0], 1),
+                                    device=src_embeddings.device,
+                                    dtype=src_embeddings.dtype,
+                                )
+                                tgt_norms_sq = torch.zeros(
+                                    (target_embeddings.shape[0],),
+                                    device=target_embeddings.device,
+                                    dtype=target_embeddings.dtype,
+                                )
+
+                            for i in tqdm(
+                                range(self.dims),
+                                desc=f"Recall on {mode} ({ablation}) - {contrib_string}",
+                            ):
+                                if i > 0:
+                                    # Extract the specific column for the removed dimension
+                                    dim_to_update = feature_dimensions[i - 1]
+                                    src_col = src_embeddings[
+                                        :, dim_to_update : dim_to_update + 1
+                                    ]
+                                    tgt_col = target_embeddings[
+                                        :, dim_to_update : dim_to_update + 1
+                                    ]
+
+                                    # Rank-1 Update
+                                    if is_exclude:
+                                        dot_products -= src_col @ tgt_col.T
+                                        src_norms_sq -= src_col**2
+                                        tgt_norms_sq -= tgt_col.flatten() ** 2
+                                    else:
+                                        dot_products += src_col @ tgt_col.T
+                                        src_norms_sq += src_col**2
+                                        tgt_norms_sq += tgt_col.flatten() ** 2
+
+                                # Avoid division by zero
+                                denom = torch.sqrt(
+                                    torch.clamp(src_norms_sq, min=1e-12)
+                                    * torch.clamp(tgt_norms_sq, min=1e-12)
+                                )
+                                sim_matrix = dot_products / denom
+
+                                # Mask out the anchor itself for I2I and T2T
+                                if mode in ["I2I", "T2T"]:
+                                    sim_matrix.fill_diagonal_(-float("inf"))
+
+                                # Get the closest neighbor index
+                                predictions = (
+                                    torch.argmax(sim_matrix, dim=1).cpu().numpy()
+                                )
+                                img_labels_np = (
+                                    self.img_labels
+                                    if isinstance(self.img_labels, np.ndarray)
+                                    else np.array(self.img_labels)
+                                )
+                                recall = recall_score(
+                                    img_labels_np,
+                                    img_labels_np[predictions],
+                                    average="micro",
+                                )
+
+                                recall_score_list.append(recall)
+                                if recall >= max_recall:
+                                    max_recall = recall
+                                    max_idx = i
+
+                            recall_score_lists.append(recall_score_list)
+                            valid_attributions.append(attr)
+                            self.recall_dict[ablation][mode][contrib_string] = (
+                                recall_score_list
+                            )
+
+                            # Plot Individual Curve
+                            parsed_contrib = f"{log} {attr} Contribution"
+                            plot_title = f"{title_per_plot} ({mode}) when {action_word} {parsed_contrib} {metadata}"
+                            plot_single_curve(
+                                recall_score_list,
+                                max_idx,
+                                is_exclude,
+                                plot_title,
+                                f"{file_name}_{mode}_{contrib_string}_{ablation}.png",
+                                xlabel_word,
+                            )
+
+                        # Plot Combined Lines (All attributions for this mode/logic/direction)
+                        if recall_score_lists:
+                            plt.figure(figsize=(12, 7))
+                            plt.title(
+                                f"{title_per_plot} ({mode}) when {action_word} contributions ({log}) {metadata}"
+                            )
+                            plt.xlabel(f"Number of {xlabel_word} dimensions")
+                            plt.ylabel("Recall score")
+
+                            for i, r_list in enumerate(recall_score_lists):
+                                plt.plot(
+                                    list(range(self.dims)),
+                                    r_list,
+                                    color=COLORS[i % len(COLORS)],
+                                )
+
+                            initial_score = (
+                                recall_score_lists[0][0]
+                                if is_exclude
+                                else recall_score_lists[0][-1]
+                            )
+                            plt.axhline(
+                                y=initial_score,
+                                color="#ec6664",
+                                linestyle=":",
+                                label=f"Initial score (0 {xlabel_word}) = {initial_score:.3f}",
+                            )
+
+                            plt.legend(
+                                labels=valid_attributions,
+                                title="Contribution",
+                                loc="lower left",
+                            )
+                            plt.tight_layout()
+
+                            save_path = f"{file_name}_{mode}_{log}_{direction}_combined_{ablation}.png"
+                            plt.savefig(os.path.join(self.plots_path, save_path))
+                            plt.close()
+
+        # Cross-Mode Global Plots
+        for ablation in ablation_modes:
+            action_word = "removing" if ablation == "exclude" else "keeping"
+            xlabel_word = "removed" if ablation == "exclude" else "kept"
+
+            for log in logic:
+                for direction in ["I2T", "T2I"]:
+                    for attr in attributions:
+                        contrib_string = f"{log}_{attr}_Contribution_{direction}"
+
+                        recall_lists, labels_list = [], []
+                        plt.figure(figsize=(12, 7))
+
+                        for mode in modes:
+                            # Align lookup keys dynamically like original
+                            lookup_key = contrib_string
+                            if "I2T" in contrib_string and (
+                                "T2I" in mode or mode == "T2T"
+                            ):
+                                lookup_key = contrib_string.replace("_I2T", "_T2I")
+                            elif "T2I" in contrib_string and (
+                                "I2T" in mode or mode == "I2I"
+                            ):
+                                lookup_key = contrib_string.replace("_T2I", "_I2T")
+
+                            # Fallback if specific translation missing
+                            if lookup_key not in self.recall_dict[ablation].get(
+                                mode, {}
+                            ) and contrib_string in self.recall_dict[ablation].get(
+                                mode, {}
+                            ):
+                                lookup_key = contrib_string
+
+                            try:
+                                recall_lists.append(
+                                    self.recall_dict[ablation][mode][lookup_key]
+                                )
+                                labels_list.append(mode)
+                            except KeyError:
+                                continue
+
+                        if not recall_lists:
+                            plt.close()
+                            continue
+
+                        for i, recall_list in enumerate(recall_lists):
+                            plt.plot(
+                                list(range(self.dims)),
+                                recall_list,
+                                color=COLORS[i % len(COLORS)],
+                                label=labels_list[i],
+                            )
+                            initial_score = (
+                                recall_list[0]
+                                if ablation == "exclude"
+                                else recall_list[-1]
+                            )
+                            plt.axhline(
+                                y=initial_score,
+                                color=COLORS_LINES[i % len(COLORS_LINES)],
+                                linestyle=":",
+                                label=f"Initial score {labels_list[i]} = {initial_score:.3f}",
+                            )
+
+                        clean_contrib_title = f"{attr} Contribution"
+                        plt.title(
+                            f"Evolution of Recall Across Modes ({log}) - {clean_contrib_title} ({action_word}) {metadata}"
+                        )
+                        plt.xlabel(f"Number of {xlabel_word} dimensions")
+                        plt.ylabel("Recall score")
+
+                        plt.legend(
+                            loc="upper left",
+                            bbox_to_anchor=(0.0, -0.15),
+                            ncol=4,
+                            fontsize=10,
+                        )
+                        plt.gcf().subplots_adjust(bottom=0.22)
+
+                        save_path = f"{file_name}_combined_{direction}_{contrib_string}_{ablation}.png"
+                        plt.savefig(os.path.join(self.plots_path, save_path))
+                        plt.close()
+        return
+
+    def plot_mutual_improvement_i2t_t2i(
+        self,
+        file_name: str,
+        title_per_plot: str = "Mutual Recall Improvement",
+        metadata: Optional[str] = "",
+        logic: Iterable[str] = ["Naive", "Class_Aware"],
+        attributions: Iterable[str] = ["Positive", "Negative", "Net", "Absolute"],
+        ablation_modes: Iterable[str] = ["exclude", "keep"],
+    ) -> None:
+        """
+        Computes and plots the evolution of Recall@1 for both I2T and T2I simultaneously
+        under the EXACT SAME sequence of removed/kept dimensions, highlighting and saving
+        the exact dimension count that yields the maximum combined mutual improvement.
+        """
+        if not self.top_dimensions_computed:
+            self.compute_top_dimensions()
+
+        logic = [elem.title() for elem in logic]
+        attributions = [elem.title() for elem in attributions]
+        ablation_modes = [elem.lower() for elem in ablation_modes]
+
+        MODE_CONFIGS = {
+            "I2T": {"src": "img_embeddings", "target": "text_embeddings"},
+            "T2I": {"src": "text_embeddings", "target": "img_embeddings"},
+        }
+        LOGIC_MAP = {"Naive": "", "Class_Aware": "class_aware_"}
+        ATTR_MAP = {
+            "Positive": "pos",
+            "Negative": "neg",
+            "Net": "net",
+            "Absolute": "abs",
+        }
+
+        # Initialize a list to save the absolute best spots for later analysis
+        if not hasattr(self, "mutual_max_records"):
+            self.mutual_max_records = []
+
+        # Helper func to compute recalls
+        def _compute_recalls(
+            eval_mode: str, basis_direction: str, log: str, attr: str, ablation: str
+        ) -> List[float]:
+            is_exclude = ablation == "exclude"
+            config = MODE_CONFIGS[eval_mode]
+            src_embeddings = getattr(self, config["src"])
+            target_embeddings = getattr(self, config["target"])
+
+            dir_lower = basis_direction.lower()
+            attr_name = f"{LOGIC_MAP[log]}{dir_lower}_{ATTR_MAP[attr]}_idx"
+            feature_dimensions = getattr(self, attr_name)
+
+            recall_score_list = []
+
+            if is_exclude:
+                dot_products = src_embeddings @ target_embeddings.T
+                src_norms_sq = torch.sum(src_embeddings**2, dim=1, keepdim=True)
+                tgt_norms_sq = torch.sum(target_embeddings**2, dim=1)
+            else:
+                dot_products = torch.zeros(
+                    (src_embeddings.shape[0], target_embeddings.shape[0]),
+                    device=src_embeddings.device,
+                    dtype=src_embeddings.dtype,
+                )
+                src_norms_sq = torch.zeros(
+                    (src_embeddings.shape[0], 1),
+                    device=src_embeddings.device,
+                    dtype=src_embeddings.dtype,
+                )
+                tgt_norms_sq = torch.zeros(
+                    (target_embeddings.shape[0],),
+                    device=target_embeddings.device,
+                    dtype=target_embeddings.dtype,
+                )
+
+            for i in tqdm(
+                range(self.dims),
+                desc=f"Eval {eval_mode} on {basis_direction} basis ({ablation}) - {log} {attr}",
+            ):
+                if i > 0:
+                    dim_to_update = feature_dimensions[i - 1]
+                    src_col = src_embeddings[:, dim_to_update : dim_to_update + 1]
+                    tgt_col = target_embeddings[:, dim_to_update : dim_to_update + 1]
+
+                    if is_exclude:
+                        dot_products -= src_col @ tgt_col.T
+                        src_norms_sq -= src_col**2
+                        tgt_norms_sq -= tgt_col.flatten() ** 2
+                    else:
+                        dot_products += src_col @ tgt_col.T
+                        src_norms_sq += src_col**2
+                        tgt_norms_sq += tgt_col.flatten() ** 2
+
+                denom = torch.sqrt(
+                    torch.clamp(src_norms_sq, min=1e-12)
+                    * torch.clamp(tgt_norms_sq, min=1e-12)
+                )
+                sim_matrix = dot_products / denom
+
+                predictions = torch.argmax(sim_matrix, dim=1).cpu().numpy()
+                img_labels_np = (
+                    self.img_labels
+                    if isinstance(self.img_labels, np.ndarray)
+                    else np.array(self.img_labels)
+                )
+                recall = recall_score(
+                    img_labels_np, img_labels_np[predictions], average="micro"
+                )
+                recall_score_list.append(recall)
+
+            return recall_score_list
+
+        # Main processing loops
+        for log in logic:
+            for attr in attributions:
+                for ablation in ablation_modes:
+                    is_exclude = ablation == "exclude"
+                    action_word = "removing" if is_exclude else "keeping"
+                    xlabel_word = "removed" if is_exclude else "kept"
+
+                    for basis in ["I2T", "T2I"]:
+                        # 1. Compute curves
+                        i2t_recalls = _compute_recalls(
+                            eval_mode="I2T",
+                            basis_direction=basis,
+                            log=log,
+                            attr=attr,
+                            ablation=ablation,
+                        )
+                        t2i_recalls = _compute_recalls(
+                            eval_mode="T2I",
+                            basis_direction=basis,
+                            log=log,
+                            attr=attr,
+                            ablation=ablation,
+                        )
+
+                        # 2. Find baselines and improvements
+                        init_i2t = i2t_recalls[0] if is_exclude else i2t_recalls[-1]
+                        init_t2i = t2i_recalls[0] if is_exclude else t2i_recalls[-1]
+
+                        i2t_gains = np.array(i2t_recalls) - init_i2t
+                        t2i_gains = np.array(t2i_recalls) - init_t2i
+
+                        # 3. Calculate Mutual Mask and Max Point
+                        mutual_mask = (i2t_gains > 0) & (t2i_gains > 0)
+
+                        max_mutual_idx = None
+                        if np.any(mutual_mask):
+                            combined_gains = i2t_gains + t2i_gains
+                            # Mask out any region where BOTH don't improve
+                            masked_gains = np.where(
+                                mutual_mask, combined_gains, -np.inf
+                            )
+                            max_mutual_idx = int(np.argmax(masked_gains))
+
+                            # SAVE the record for data analysis later
+                            self.mutual_max_records.append(
+                                {
+                                    "basis_direction": basis,
+                                    "logic": log,
+                                    "attribution": attr,
+                                    "ablation_mode": ablation,
+                                    "optimal_dims": max_mutual_idx,
+                                    "i2t_max_recall": float(
+                                        i2t_recalls[max_mutual_idx]
+                                    ),
+                                    "t2i_max_recall": float(
+                                        t2i_recalls[max_mutual_idx]
+                                    ),
+                                    "combined_gain": float(
+                                        masked_gains[max_mutual_idx]
+                                    ),
+                                }
+                            )
+
+                        # 4. Plotting
+                        plt.figure(figsize=(12, 7))
+                        x_axis = list(range(self.dims))
+
+                        plt.plot(
+                            x_axis,
+                            i2t_recalls,
+                            color="#1f78b4",
+                            label="I2T Recall Evolution",
+                        )
+                        plt.plot(
+                            x_axis,
+                            t2i_recalls,
+                            color="#33a02c",
+                            label="T2I Recall Evolution",
+                        )
+
+                        plt.axhline(
+                            y=init_i2t,
+                            color="#a6cee3",
+                            linestyle=":",
+                            label=f"Initial I2T = {init_i2t:.3f}",
+                        )
+                        plt.axhline(
+                            y=init_t2i,
+                            color="#b2df8a",
+                            linestyle=":",
+                            label=f"Initial T2I = {init_t2i:.3f}",
+                        )
+
+                        # Shade Mutual Region
+                        plt.fill_between(
+                            x_axis,
+                            0,
+                            1,
+                            where=mutual_mask,
+                            color="#FFD700",
+                            alpha=0.3,
+                            transform=plt.gca().get_xaxis_transform(),
+                            label="Mutual Improvement Region",
+                        )
+
+                        # Highlight the Absolute Maximum Overlap Point
+                        if max_mutual_idx is not None:
+                            plt.axvline(
+                                x=max_mutual_idx,
+                                color="#e7298a",
+                                linestyle="--",
+                                label=f"Max Mutual Gain (D={max_mutual_idx} - I2T={i2t_recalls[max_mutual_idx]:.3f} - T2I={t2i_recalls[max_mutual_idx]:.3f})",
+                            )
+                            # Draw prominent dots on the curves at this exact X-coordinate
+                            plt.scatter(
+                                [max_mutual_idx, max_mutual_idx],
+                                [
+                                    i2t_recalls[max_mutual_idx],
+                                    t2i_recalls[max_mutual_idx],
+                                ],
+                                color="#e7298a",
+                                zorder=5,
+                            )
+
+                        parsed_contrib = f"{log} {attr} Contribution"
+                        plt.title(
+                            f"{title_per_plot} - I2T vs T2I when {action_word} {basis} {parsed_contrib} {metadata}"
+                        )
+                        plt.xlabel(f"Number of {xlabel_word} dimensions")
+                        plt.ylabel("Recall score")
+
+                        plt.legend(
+                            loc="lower left",
+                            bbox_to_anchor=(0.0, -0.3),
+                            ncol=3,
+                            fontsize=10,
+                        )
+                        plt.gcf().subplots_adjust(bottom=0.25)
+
+                        save_path = f"{file_name}_mutual_improvement_basis_{basis}_{log}_{attr}_{ablation}.png"
+                        plt.savefig(os.path.join(self.plots_path, save_path))
+                        plt.close()
+        return
+
+    @torch.no_grad
+    def plot_confusion_matrices(
+        self,
+        file_name: str,
+        title_per_plot: str = "Confusion Matrix",
+        metadata: Optional[str] = "",
+        modes: Iterable[str] = ["I2I", "I2T", "T2I", "T2T"],
+        logic: Iterable[str] = ["Naive", "Class_Aware"],
+        attributions: Iterable[str] = ["Positive", "Negative", "Net", "Absolute"],
+        exclude_top_dimensions: Optional[Union[int, Iterable[int]]] = None,
+        keep_top_dimensions: Optional[Union[int, Iterable[int]]] = None,
+    ) -> None:
+        """
+        For each mode (I2I, I2T, T2I or T2T), plots the confusion matrix, when ablating the embeddings according to the given logic (Naive, Class_Aware),
+        by excluding and/or keeping the top dimensions given in attributions.
+
+        :param file_name: Prefix of the file name of each plot
+        :param title_per_plot: What will be at the beginning of the title of each plot
+        :param metadata: What will be added next to the title
+        :param modes: Which modes to plot ("I2I", "I2T", "T2I", "T2T")
+        :param logic: Which attribution logic to plot can be more than 1 ("Naive", "Class_Aware")
+        :param attributions: Which attribution to keep or exclude ("Positive", "Negative", "Net", "Absolute")
+        :param exclude_top_dimensions: How many dimensions to exclude (if None it will be ignored)
+        :param keep_top_dimensions: How many dimensions to keep (if None it will be ignored)
+
+        """
+        if not self.top_dimensions_computed:
+            self.compute_top_dimensions()
+
+        modes = [elem.upper() for elem in modes]
+        logic = [elem.title() for elem in logic]
+        attributions = [elem.title() for elem in attributions]
 
         # Colors for matrix
         colors = ["#d7191c", "#fdae61", "#ffffbf", "#abd9e9", "#2c7bb6"][::-1]
         cmap = LinearSegmentedColormap.from_list("ConfMatrixCmap", colors)
 
-        for mode in ["I2I", "I2T", "T2I", "T2T"]:
-            # Recall@1
-            knn = NearestNeighbors(n_neighbors=1, metric="cosine")
+        # Build an execution queue of ablation tasks
+        ablation_tasks = []
 
-            if mode == "I2I":
-                target_embeddings = self.img_embeddings
-                src_embeddings = self.img_embeddings
+        if exclude_top_dimensions is not None:
+            ex_dims = (
+                [exclude_top_dimensions]
+                if isinstance(exclude_top_dimensions, int)
+                else list(exclude_top_dimensions)
+            )
+            if 0 not in ex_dims:
+                ex_dims = [0] + ex_dims  # Always ensure baseline is evaluated
+            ablation_tasks.append(
+                {"targets": ex_dims, "is_exclude": True, "label": "exclude"}
+            )
 
-                contribution_type = [
-                    [
-                        "Naive_Positive_Contribution_I2T",
-                        "Naive_Negative_Contribution_I2T",
-                        "Naive_Net_Contribution_I2T",
-                        "Naive_Absolute_Contribution_I2T",
-                        "Class_Aware_Positive_Contribution_I2T",
-                        "Class_Aware_Negative_Contribution_I2T",
-                        "Class_Aware_Net_Contribution_I2T",
-                        "Class_Aware_Absolute_Contribution_I2T",
-                    ],
-                    [
-                        "Naive_Positive_Contribution_T2I",
-                        "Naive_Negative_Contribution_T2I",
-                        "Naive_Net_Contribution_T2I",
-                        "Naive_Absolute_Contribution_T2I",
-                        "Class_Aware_Positive_Contribution_T2I",
-                        "Class_Aware_Negative_Contribution_T2I",
-                        "Class_Aware_Net_Contribution_T2I",
-                        "Class_Aware_Absolute_Contribution_T2I",
-                    ],
-                ]
+        if keep_top_dimensions is not None:
+            kp_dims = (
+                [keep_top_dimensions]
+                if isinstance(keep_top_dimensions, int)
+                else list(keep_top_dimensions)
+            )
+            ablation_tasks.append(
+                {"targets": kp_dims, "is_exclude": False, "label": "keep"}
+            )
 
-                feature_dims_to_remove = [
-                    [
-                        self.i2t_pos_idx,
-                        self.i2t_neg_idx,
-                        self.i2t_net_idx,
-                        self.i2t_abs_idx,
-                        self.class_aware_i2t_pos_idx,
-                        self.class_aware_i2t_neg_idx,
-                        self.class_aware_i2t_net_idx,
-                        self.class_aware_i2t_abs_idx,
-                    ],
-                    [
-                        self.t2i_pos_idx,
-                        self.t2i_neg_idx,
-                        self.t2i_net_idx,
-                        self.t2i_abs_idx,
-                        self.class_aware_t2i_pos_idx,
-                        self.class_aware_t2i_neg_idx,
-                        self.class_aware_t2i_net_idx,
-                        self.class_aware_t2i_abs_idx,
-                    ],
-                ]
+        # Fallback to standard baseline if nothing was provided
+        if not ablation_tasks:
+            ablation_tasks.append(
+                {"targets": [0], "is_exclude": True, "label": "exclude"}
+            )
 
-            elif mode == "I2T":
-                target_embeddings = self.text_embeddings
-                src_embeddings = self.img_embeddings
+        # Structural Mappings
+        MODE_CONFIGS = {
+            "I2I": {
+                "src": "img_embeddings",
+                "target": "img_embeddings",
+                "directions": ["I2T", "T2I"],
+            },
+            "I2T": {
+                "src": "img_embeddings",
+                "target": "text_embeddings",
+                "directions": ["I2T"],
+            },
+            "T2I": {
+                "src": "text_embeddings",
+                "target": "img_embeddings",
+                "directions": ["T2I"],
+            },
+            "T2T": {
+                "src": "text_embeddings",
+                "target": "text_embeddings",
+                "directions": ["I2T", "T2I"],
+            },
+        }
+        LOGIC_MAP = {"Naive": "", "Class_Aware": "class_aware_"}
+        ATTR_MAP = {
+            "Positive": "pos",
+            "Negative": "neg",
+            "Net": "net",
+            "Absolute": "abs",
+        }
 
-                contribution_type = [
-                    [
-                        "Naive_Positive_Contribution_I2T",
-                        "Naive_Negative_Contribution_I2T",
-                        "Naive_Net_Contribution_I2T",
-                        "Naive_Absolute_Contribution_I2T",
-                        "Class_Aware_Positive_Contribution_I2T",
-                        "Class_Aware_Negative_Contribution_I2T",
-                        "Class_Aware_Net_Contribution_I2T",
-                        "Class_Aware_Absolute_Contribution_I2T",
-                    ]
-                ]
+        # Main Processing Loops
+        for mode in modes:
+            if mode not in MODE_CONFIGS:
+                continue
 
-                feature_dims_to_remove = [
-                    [
-                        self.i2t_pos_idx,
-                        self.i2t_neg_idx,
-                        self.i2t_net_idx,
-                        self.i2t_abs_idx,
-                        self.class_aware_i2t_pos_idx,
-                        self.class_aware_i2t_neg_idx,
-                        self.class_aware_i2t_net_idx,
-                        self.class_aware_i2t_abs_idx,
-                    ],
-                ]
+            config = MODE_CONFIGS[mode]
+            src_embeddings = getattr(self, config["src"])
+            target_embeddings = getattr(self, config["target"])
 
-            elif mode == "T2I":
-                target_embeddings = self.img_embeddings
-                src_embeddings = self.text_embeddings
+            for direction in config["directions"]:
+                dir_lower = direction.lower()
 
-                contribution_type = [
-                    [
-                        "Naive_Positive_Contribution_T2I",
-                        "Naive_Negative_Contribution_T2I",
-                        "Naive_Net_Contribution_T2I",
-                        "Naive_Absolute_Contribution_T2I",
-                        "Class_Aware_Positive_Contribution_T2I",
-                        "Class_Aware_Negative_Contribution_T2I",
-                        "Class_Aware_Net_Contribution_T2I",
-                        "Class_Aware_Absolute_Contribution_T2I",
-                    ]
-                ]
+                for log in logic:
+                    for attr in attributions:
+                        # Resolve names dynamically
+                        contrib_string = f"{log}_{attr}_Contribution_{direction}"
+                        attr_name = f"{LOGIC_MAP[log]}{dir_lower}_{ATTR_MAP[attr]}_idx"
+                        feature_dimensions = getattr(self, attr_name)
 
-                feature_dims_to_remove = [
-                    [
-                        self.t2i_pos_idx,
-                        self.t2i_neg_idx,
-                        self.t2i_net_idx,
-                        self.t2i_abs_idx,
-                        self.class_aware_t2i_pos_idx,
-                        self.class_aware_t2i_neg_idx,
-                        self.class_aware_t2i_net_idx,
-                        self.class_aware_t2i_abs_idx,
-                    ]
-                ]
+                        # Run through all scheduled tasks (Excludes, Keeps, or both)
+                        for task in ablation_tasks:
+                            dim_targets = task["targets"]
+                            is_exclude = task["is_exclude"]
+                            task_label = task["label"]
 
-            elif mode == "T2T":
-                target_embeddings = self.text_embeddings
-                src_embeddings = self.text_embeddings
+                            for top_d in tqdm(
+                                dim_targets,
+                                desc=f"[{task_label.upper()}] on {contrib_string}",
+                                total=len(dim_targets),
+                            ):
+                                # Choose the correct slicing strategy
+                                if is_exclude:
+                                    reduced_target = exclude_dimensions(
+                                        target_embeddings, feature_dimensions[:top_d]
+                                    )
+                                    reduced_src = exclude_dimensions(
+                                        src_embeddings, feature_dimensions[:top_d]
+                                    )
+                                    suffix = (
+                                        f"exclude_{top_d}" if top_d > 0 else "baseline"
+                                    )
+                                else:
+                                    if top_d == 0:
+                                        reduced_target = target_embeddings
+                                        reduced_src = src_embeddings
+                                        suffix = "baseline"
+                                    else:
+                                        reduced_target = keep_dimensions(
+                                            target_embeddings,
+                                            feature_dimensions[:top_d],
+                                        )
+                                        reduced_src = keep_dimensions(
+                                            src_embeddings, feature_dimensions[:top_d]
+                                        )
+                                        suffix = f"keep_{top_d}"
 
-                contribution_type = [
-                    [
-                        "Naive_Positive_Contribution_I2T",
-                        "Naive_Negative_Contribution_I2T",
-                        "Naive_Net_Contribution_I2T",
-                        "Naive_Absolute_Contribution_I2T",
-                        "Class_Aware_Positive_Contribution_I2T",
-                        "Class_Aware_Negative_Contribution_I2T",
-                        "Class_Aware_Net_Contribution_I2T",
-                        "Class_Aware_Absolute_Contribution_I2T",
-                    ],
-                    [
-                        "Naive_Positive_Contribution_T2I",
-                        "Naive_Negative_Contribution_T2I",
-                        "Naive_Net_Contribution_T2I",
-                        "Naive_Absolute_Contribution_T2I",
-                        "Class_Aware_Positive_Contribution_T2I",
-                        "Class_Aware_Negative_Contribution_T2I",
-                        "Class_Aware_Net_Contribution_T2I",
-                        "Class_Aware_Absolute_Contribution_T2I",
-                    ],
-                ]
+                                # Cosine Similarity calculation
+                                norm_target = F.normalize(reduced_target, p=2, dim=1)
+                                norm_src = F.normalize(reduced_src, p=2, dim=1)
+                                sim_matrix = norm_src @ norm_target.T
 
-                feature_dims_to_remove = [
-                    [
-                        self.i2t_pos_idx,
-                        self.i2t_neg_idx,
-                        self.i2t_net_idx,
-                        self.i2t_abs_idx,
-                        self.class_aware_i2t_pos_idx,
-                        self.class_aware_i2t_neg_idx,
-                        self.class_aware_i2t_net_idx,
-                        self.class_aware_i2t_abs_idx,
-                    ],
-                    [
-                        self.t2i_pos_idx,
-                        self.t2i_neg_idx,
-                        self.t2i_net_idx,
-                        self.t2i_abs_idx,
-                        self.class_aware_t2i_pos_idx,
-                        self.class_aware_t2i_neg_idx,
-                        self.class_aware_t2i_net_idx,
-                        self.class_aware_t2i_abs_idx,
-                    ],
-                ]
+                                # Mask out anchor self-similarity
+                                if mode in ["I2I", "T2T"]:
+                                    sim_matrix.fill_diagonal_(-float("inf"))
 
-            # Plot confusion matrix for every mode, and remove dimensions according to each ablation logic
-            for contribution_list, feature_dims_list in zip(
-                contribution_type, feature_dims_to_remove
-            ):
-                for contribution, feature_dimensions in zip(
-                    contribution_list, feature_dims_list
-                ):
-                    for top_d in [0] + top_dimensions:
-                        # Recall@1
-                        knn = NearestNeighbors(n_neighbors=1, metric="cosine")
+                                # Prediction step
+                                preds_idx = (
+                                    torch.argmax(sim_matrix, dim=1).cpu().numpy()
+                                )
+                                img_labels_np = (
+                                    self.img_labels
+                                    if isinstance(self.img_labels, np.ndarray)
+                                    else np.array(self.img_labels)
+                                )
+                                y_pred = img_labels_np[preds_idx]
 
-                        # Remove top i dimensions from data
-                        reduced_target, reduced_src = (
-                            exclude_dimensions(
-                                target_embeddings, feature_dimensions[:top_d]
-                            ),
-                            exclude_dimensions(
-                                src_embeddings, feature_dimensions[:top_d]
-                            ),
-                        )
+                                # Reuse a uniquely identified figure window and clear it entirely to prevent growth
+                                plt.figure(
+                                    "confusion_matrix_fig", figsize=(12, 8)
+                                ).clf()
+                                ax = plt.figure(
+                                    "confusion_matrix_fig", figsize=(12, 8)
+                                ).gca()
 
-                        # Fit the KNN with the reduced data
-                        # The labels are the same for image and text so it doesn't matter which we use
-                        knn.fit(reduced_target, self.img_labels)
+                                # Create confusion matrix
+                                ConfusionMatrixDisplay.from_predictions(
+                                    y_true=img_labels_np,
+                                    y_pred=y_pred,
+                                    normalize="true",
+                                    ax=ax,
+                                    values_format=".2f",
+                                    xticks_rotation=45,
+                                    cmap=cmap,
+                                    text_kw={"fontweight": "bold", "color": "black"},
+                                )
 
-                        # Get neighbors (we get two neighbors, because when we do I2I or T2T the first neighbor is always the anchor)
-                        _, neighbor_indices = knn.kneighbors(
-                            reduced_src, n_neighbors=2, return_distance=True
-                        )
+                                plt.title(
+                                    f"{title_per_plot} {metadata} {mode} {contrib_string} {suffix}"
+                                )
+                                plt.tight_layout()
 
-                        if mode == "I2I" or mode == "T2T":
-                            y_pred = self.img_labels[neighbor_indices[:, 1]]
+                                save_name = (
+                                    f"{file_name}_{mode}_{contrib_string}_{suffix}.png"
+                                )
+                                plt.savefig(os.path.join(self.plots_path, save_name))
 
-                        else:
-                            y_pred = self.img_labels[neighbor_indices[:, 1]]
-
-                        disp = ConfusionMatrixDisplay.from_predictions(
-                            y_true=self.img_labels, y_pred=y_pred, normalize="true"
-                        )
-                        ax = plt.figure(figsize=(12, 8)).gca()
-                        disp.plot(
-                            ax=ax,
-                            values_format=".2f",
-                            xticks_rotation=45,
-                            cmap=cmap,
-                            text_kw={"fontweight": "bold", "color": "black"},
-                        )
-                        # Title and stuff
-                        plt.title(f"{title} {mode} {contribution} {top_d} {metadata}")
-                        plt.tight_layout()
-                        plt.savefig(
-                            os.path.join(
-                                self.plots_path,
-                                file_name + f"_{mode}_{contribution}_top{top_d}.png",
-                            )
-                        )
-                        plt.close("all")
-
+        # Close out the canvas permanently once all loops complete
+        plt.close("confusion_matrix_fig")
         return
 
 

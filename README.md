@@ -1,7 +1,6 @@
 # MMPathReview
 Official code repository for MMPathReview. A review of the performarce of Histopathological foundation models on three tasks:
 - Cross-modal retrieval
-- Visual question answering
 - Report Generation
 
 
@@ -62,8 +61,3 @@ docker build -t <name>:<tag> .
 To be added
 
 CWE-605
-
-
-## TODO list:
-- Change env variable "WSI_Directory" to accept a list of directories
-- Check with PyDantic if model is supported in selected pipeline
