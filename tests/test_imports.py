@@ -32,6 +32,7 @@ import pytest
         "re",
         "faiss",
         "torchmetrics",
+        "safetensors",
         # Repos
         "CLAM.WholeSlideImage",
         "HistGen.dinov2.vision_transformer",

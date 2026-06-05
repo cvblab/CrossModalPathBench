@@ -1,5 +1,7 @@
 from typing import Tuple, Optional, Iterable, Union, List
 import os
+import io
+
 from safetensors.torch import save_file as safetensors_save_file
 from safetensors import safe_open as safetensors_safe_open
 from src.utils.utils import exclude_dimensions, keep_dimensions
@@ -22,6 +24,7 @@ import torch.nn.functional as F
 import faiss
 from captum.attr import IntegratedGradients
 from tqdm_loggable.auto import tqdm
+from PIL import Image
 
 
 class FeatureAnalyzer:
@@ -1656,7 +1659,14 @@ class FeatureAnalyzer:
             ["Positive", "Negative", "Net", "Absolute"],
             [pos_idx, neg_idx, net_idx, abs_idx],
         ):
-            for top_d in top_dimensions:
+            # Initialize the frame list for this specific ablation loop
+            frames = []
+
+            for top_d in tqdm(
+                top_dimensions,
+                desc=f"Computing Unimodal TSNE for {ablation}",
+                total=len(top_dimensions),
+            ):
                 reduced_embeddings = exclude_dimensions(
                     data_subset, feature_dims[:top_d]
                 )
@@ -1668,7 +1678,9 @@ class FeatureAnalyzer:
                 embs_2d = tsne.fit_transform(reduced_embeddings)
 
                 # Plot
-                plt.figure(figsize=(12, 8))
+                plt.figure("unimodal_tsne_fig", figsize=(12, 8)).clf()
+                _ = plt.figure("unimodal_tsne_fig").gca()
+
                 palette = plt.get_cmap("tab20").colors
 
                 # Plot each label separately to build the legend automatically
@@ -1686,7 +1698,12 @@ class FeatureAnalyzer:
                     )
 
                 # Polish (the plot, not like, Polish from Poland)
-                plt.title(f"{title} {metadata}", fontweight="bold", fontsize=16, pad=20)
+                plt.title(
+                    f"{title} {metadata} - {ablation} (Top {top_d})",
+                    fontweight="bold",
+                    fontsize=16,
+                    pad=20,
+                )
                 plt.grid(True, linestyle="--", alpha=0.3)
 
                 # Move legend outside
@@ -1699,13 +1716,33 @@ class FeatureAnalyzer:
                 )
 
                 plt.tight_layout()
-                plt.savefig(
-                    os.path.join(
-                        self.plots_path,
-                        file_name + f"_{modality}_{logic}_{ablation}_top{top_d}.png",
-                    )
+
+                # Save individual PNG
+                png_name = f"{file_name}_{modality}_{logic}_{ablation}_top{top_d}.png"
+                plt.savefig(os.path.join(self.plots_path, png_name))
+
+                # Save frame to in-memory buffer for GIF
+                buf = io.BytesIO()
+                plt.savefig(buf, format="png")
+                buf.seek(0)
+                frames.append(Image.open(buf).copy())  # Copy to safely close buffer
+                buf.close()
+
+            # Compile the GIF for this ablation once the dimension loop ends
+            if frames:
+                gif_name = f"{file_name}_{modality}_{logic}_{ablation}_ablation.gif"
+                gif_path = os.path.join(self.plots_path, gif_name)
+
+                frames[0].save(
+                    gif_path,
+                    save_all=True,
+                    append_images=frames[1:],
+                    duration=750,
+                    loop=0,
                 )
-                plt.close()
+
+        # Close the persistent figure once all loops are done
+        plt.close("unimodal_tsne_fig")
 
         return
 
@@ -1818,6 +1855,9 @@ class FeatureAnalyzer:
 
         # Now, we remove dimensions from the embeddings
         for contribution, feature_dims in zip(contribution_type, feature_dims_list):
+            # Initialize the frame list for this specific contribution loop
+            frames = []
+
             for top_d in tqdm(
                 top_dimensions,
                 desc=f"Computing Multimodal Ablated TSNE for {contribution}",
@@ -1837,7 +1877,9 @@ class FeatureAnalyzer:
                 text_2d = res_2d[len(img_data_subset) :]
 
                 # Plot
-                plt.figure(figsize=(12, 8))
+                plt.figure("tsne_fig", figsize=(12, 8)).clf()
+                _ = plt.figure("tsne_fig").gca()
+
                 unique_labels = np.unique(labels_subset)
                 palette = plt.get_cmap("tab20").colors
 
@@ -1877,7 +1919,6 @@ class FeatureAnalyzer:
                     legend_labels.append(label)
 
                 # Combined Legend
-                # The HandlerTuple tells Matplotlib to draw both icons in the same legend slot
                 plt.legend(
                     handles=legend_handles,
                     labels=legend_labels,
@@ -1889,6 +1930,7 @@ class FeatureAnalyzer:
                     fontsize="small",
                 )
 
+                # Fixed f-string quotes for title
                 plt.title(
                     f"{title} {' '.join(contribution.split('_'))} top{top_d} {metadata}",
                     fontweight="bold",
@@ -1897,14 +1939,33 @@ class FeatureAnalyzer:
                 )
                 plt.grid(True, linestyle="--", alpha=0.3)
                 plt.tight_layout()
-                plt.savefig(
-                    os.path.join(
-                        self.plots_path,
-                        file_name + f"_multimodal_{contribution}_top{top_d}.png",
-                    )
-                )
-                plt.close()
 
+                # Save individual PNG
+                png_name = f"{file_name}_multimodal_{contribution}_top{top_d}.png"
+                plt.savefig(os.path.join(self.plots_path, png_name))
+
+                # Save frame to in-memory buffer for GIF
+                buf = io.BytesIO()
+                plt.savefig(buf, format="png")
+                buf.seek(0)
+                frames.append(Image.open(buf).copy())  # Copy to safely close buffer
+                buf.close()
+
+            # Compile the GIF for this contribution once the dimension loop ends
+            if frames:
+                gif_name = f"{file_name}_multimodal_{contribution}_ablation.gif"
+                gif_path = os.path.join(self.plots_path, gif_name)
+
+                frames[0].save(
+                    gif_path,
+                    save_all=True,
+                    append_images=frames[1:],
+                    duration=750,
+                    loop=0,
+                )
+
+        # Close the persistent figure
+        plt.close("tsne_fig")
         return
 
     def plot_evolution_recall_curve(
@@ -1932,7 +1993,6 @@ class FeatureAnalyzer:
         if not self.top_dimensions_computed:
             self.compute_top_dimensions()
 
-        modes = [elem.upper() for elem in modes]
         logic = [elem.title() for elem in logic]
         attributions = [elem.title() for elem in attributions]
         ablation_modes = [elem.lower() for elem in ablation_modes]
@@ -2551,6 +2611,7 @@ class FeatureAnalyzer:
         :param keep_top_dimensions: How many dimensions to keep (if None it will be ignored)
 
         """
+
         if not self.top_dimensions_computed:
             self.compute_top_dimensions()
 
@@ -2649,6 +2710,9 @@ class FeatureAnalyzer:
                             is_exclude = task["is_exclude"]
                             task_label = task["label"]
 
+                            # Initialize list to hold frames for the current ablation task
+                            frames = []
+
                             for top_d in tqdm(
                                 dim_targets,
                                 desc=f"[{task_label.upper()}] on {contrib_string}",
@@ -2657,7 +2721,8 @@ class FeatureAnalyzer:
                                 # Choose the correct slicing strategy
                                 if is_exclude:
                                     reduced_target = exclude_dimensions(
-                                        target_embeddings, feature_dimensions[:top_d]
+                                        target_embeddings,
+                                        feature_dimensions[:top_d],
                                     )
                                     reduced_src = exclude_dimensions(
                                         src_embeddings, feature_dimensions[:top_d]
@@ -2676,7 +2741,8 @@ class FeatureAnalyzer:
                                             feature_dimensions[:top_d],
                                         )
                                         reduced_src = keep_dimensions(
-                                            src_embeddings, feature_dimensions[:top_d]
+                                            src_embeddings,
+                                            feature_dimensions[:top_d],
                                         )
                                         suffix = f"keep_{top_d}"
 
@@ -2708,8 +2774,8 @@ class FeatureAnalyzer:
                                     "confusion_matrix_fig", figsize=(12, 8)
                                 ).gca()
 
-                                # Create confusion matrix
-                                ConfusionMatrixDisplay.from_predictions(
+                                # Directly passing ax stops internal double-figure generation leak (thanks Gemini)
+                                _ = ConfusionMatrixDisplay.from_predictions(
                                     y_true=img_labels_np,
                                     y_pred=y_pred,
                                     normalize="true",
@@ -2717,7 +2783,10 @@ class FeatureAnalyzer:
                                     values_format=".2f",
                                     xticks_rotation=45,
                                     cmap=cmap,
-                                    text_kw={"fontweight": "bold", "color": "black"},
+                                    text_kw={
+                                        "fontweight": "bold",
+                                        "color": "black",
+                                    },
                                 )
 
                                 plt.title(
@@ -2725,10 +2794,33 @@ class FeatureAnalyzer:
                                 )
                                 plt.tight_layout()
 
+                                # Save individual PNG
                                 save_name = (
                                     f"{file_name}_{mode}_{contrib_string}_{suffix}.png"
                                 )
                                 plt.savefig(os.path.join(self.plots_path, save_name))
+
+                                # Save frame to in-memory buffer for GIF
+                                buf = io.BytesIO()
+                                plt.savefig(buf, format="png")
+                                buf.seek(0)
+                                frames.append(
+                                    Image.open(buf).copy()
+                                )  # Use copy() so we can close the buffer safely
+                                buf.close()
+
+                            # Once the loop for this specific task finishes, compile and save the GIF
+                            if frames:
+                                gif_name = f"{file_name}_{mode}_{contrib_string}_{task_label}_ablation.gif"
+                                gif_path = os.path.join(self.plots_path, gif_name)
+
+                                frames[0].save(
+                                    gif_path,
+                                    save_all=True,
+                                    append_images=frames[1:],
+                                    duration=750,
+                                    loop=0,
+                                )
 
         # Close out the canvas permanently once all loops complete
         plt.close("confusion_matrix_fig")

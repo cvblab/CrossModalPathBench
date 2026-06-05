@@ -125,7 +125,20 @@ class Pipeline:
         self.device = devices[0]  # For the sequential pipeline we only use 1 device
 
         # Model kwargs
-        self.model_kwargs = {"musk_retrieval": kwargs.get("musk_retrieval", False)}
+        self.model_kwargs = {
+            "musk_retrieval": kwargs.get("musk_retrieval", False),
+            "save_virchow_embs": kwargs.get("save_virchow_embs", True),
+        }
+        # Virchow in models to use but not save embeddings? - Warning
+        if (
+            not self.model_kwargs["save_virchow_embs"]
+            and "virchow" in self.models_to_use
+            and "prism" not in self.models_to_use
+        ):
+            logging.warning(
+                "SAVE_VIRCHOW_EMBS is set to False, but virchow is in the list of models to use, virchow will be removed from the list of models"
+            )
+            self.models_to_use.remove("virchow")
 
         logging.info(f"Model Kwargs: \n {pformat(self.model_kwargs)}")
 
@@ -406,7 +419,7 @@ class Pipeline:
             # Load patch embeddings
             patch_embeddings = torch_from_numpy(
                 np.load(
-                    os.path.join(  # PRISM needs Virchow2 embeddings
+                    os.path.join(  # PRISM needs Virchow embeddings
                         self.store_path,
                         "patch_embeddings",
                         "virchow",
@@ -455,6 +468,17 @@ class Pipeline:
                 arr=report_embedding,
             )
 
+        # Delete Virchow patch embeddings if we said not to use them
+        if not self.model_kwargs["save_virchow_embs"]:
+            os.remove(
+                os.path.join(  # PRISM needs Virchow embeddings
+                    self.store_path,
+                    "patch_embeddings",
+                    "virchow",
+                    patch_str,
+                    slide_id + ".npy",
+                )
+            )
         return
 
     def process_titan(
@@ -496,19 +520,26 @@ class Pipeline:
             )
 
             # Get slide embedding
-            slide_embedding = self.img_embedding_function(
-                vision_encoder, device, patch_embeddings, coords, patch_size
-            )
-            np.save(
-                file=os.path.join(
-                    self.store_path,
-                    "slide_embeddings",
-                    "titan",
-                    patch_str,
-                    slide_id,
-                ),
-                arr=slide_embedding,
-            )
+            try:
+                slide_embedding = self.img_embedding_function(
+                    vision_encoder, device, patch_embeddings, coords, patch_size
+                )
+                np.save(
+                    file=os.path.join(
+                        self.store_path,
+                        "slide_embeddings",
+                        "titan",
+                        patch_str,
+                        slide_id,
+                    ),
+                    arr=slide_embedding,
+                )
+
+            # Some slides may have 1 patch, titan can't handle that
+            except Exception as e:
+                logging.error(
+                    f"TITAN had an unexpected error processing {slide_id} - {e}"
+                )
 
         if text_encoder is not None:
             # Tokenize
@@ -791,6 +822,8 @@ class Pipeline:
                             ),
                             arr=coords_list,
                         )
+
+                        # Patch embeddings
                         np.save(
                             file=os.path.join(
                                 self.store_path,

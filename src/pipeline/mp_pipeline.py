@@ -507,17 +507,31 @@ class MultiProcessPipeline(Pipeline):
                             patch_encoder_name, slide_encoder_name = key.split("-")
 
                             # Save embeddings
-                            np.save(
-                                file=os.path.join(
-                                    self.store_path,
-                                    "patch_embeddings",
-                                    patch_encoder_name,
-                                    patch_str,
-                                    slide_id,
-                                ),
-                                arr=patch_embeddings,
-                            )
+                            if key != "virchow-prism":
+                                np.save(
+                                    file=os.path.join(
+                                        self.store_path,
+                                        "patch_embeddings",
+                                        patch_encoder_name,
+                                        patch_str,
+                                        slide_id,
+                                    ),
+                                    arr=patch_embeddings,
+                                )
+                            # key == "virchow-prism"
+                            elif self.model_kwargs["save_virchow_embs"]:
+                                np.save(
+                                    file=os.path.join(
+                                        self.store_path,
+                                        "patch_embeddings",
+                                        patch_encoder_name,
+                                        patch_str,
+                                        slide_id,
+                                    ),
+                                    arr=patch_embeddings,
+                                )
 
+                            # Slide embedding
                             np.save(
                                 file=os.path.join(
                                     self.store_path,
@@ -528,6 +542,8 @@ class MultiProcessPipeline(Pipeline):
                                 ),
                                 arr=slide_embedding,
                             )
+
+                            # Report embedding
 
                             np.save(
                                 file=os.path.join(
@@ -714,16 +730,29 @@ class MultiProcessPipeline(Pipeline):
                             patch_encoder_name, slide_encoder_name = key.split("-")
 
                             # Save embeddings
-                            np.save(
-                                file=os.path.join(
-                                    self.store_path,
-                                    "patch_embeddings",
-                                    patch_encoder_name,
-                                    patch_str,
-                                    ".".join(wsi_path.split(".")[:-1]),
-                                ),
-                                arr=patch_embeddings,
-                            )
+                            if key != "virchow-prism":
+                                np.save(
+                                    file=os.path.join(
+                                        self.store_path,
+                                        "patch_embeddings",
+                                        patch_encoder_name,
+                                        patch_str,
+                                        ".".join(wsi_path.split(".")[:-1]),
+                                    ),
+                                    arr=patch_embeddings,
+                                )
+                            # key == "virchow-prism"
+                            elif self.model_kwargs["save_virchow_embs"]:
+                                np.save(
+                                    file=os.path.join(
+                                        self.store_path,
+                                        "patch_embeddings",
+                                        patch_encoder_name,
+                                        patch_str,
+                                        ".".join(wsi_path.split(".")[:-1]),
+                                    ),
+                                    arr=patch_embeddings,
+                                )
 
                             np.save(
                                 file=os.path.join(
@@ -845,9 +874,9 @@ class MultiProcessPipeline(Pipeline):
                     else:
                         continue
 
-                    logging.info(
-                        f"Report {report_id} processed: ({report_idx + 1} / {len(self.report_dataframe)})"
-                    )
+                logging.info(
+                    f"Report {report_id} processed: ({report_idx + 1} / {len(self.report_dataframe)})"
+                )
 
                 # If we enabled observability, export 1 more report processed
                 if self.model_counter_report_df is not None:

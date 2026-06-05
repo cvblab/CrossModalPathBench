@@ -362,10 +362,13 @@ MODEL_PRIORITY = {
 
 # PyDantic .env file validator
 class PipelineSettings(BaseSettings):
+    # Required
     token: str = Field(alias="HUGGINGFACE_TOKEN")
     models_to_use: List[str] = Field(alias="MODELS_TO_USE")
     devices: List[str] = Field(alias="DEVICES")
     pipeline_store_path: Path = Field(alias="PIPELINE_STORE_PATH")
+
+    # Optional
     patch_sizes: Optional[List[int]] = Field(
         default=[256, 512, 1024], alias="PATCH_SIZES"
     )
@@ -404,8 +407,10 @@ class PipelineSettings(BaseSettings):
     )  # Manually set a downsample, if set, ignores force_patching_at_20x
 
     # Model kwargs
+    # Output musk embeddings for retrieval
     musk_retrieval: Optional[bool] = Field(default=False, alias="MUSK_RETRIEVAL")
-
+    # Save Virchow embeddings or not (they take a lot of space, and Virchow is only used as feature extractor). Used if virchow-prism is used
+    save_virchow_embs: Optional[bool] = Field(default=True, alias="SAVE_VIRCHOW_EMBS")
     # Arguments for GDCWrapper
     max_retries: Optional[int] = Field(default=10, alias="MAX_RETRIES")
 
