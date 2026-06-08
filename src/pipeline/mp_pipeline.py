@@ -44,6 +44,9 @@ class MultiProcessPipeline(Pipeline):
     ):
         """Function to process models that are patch_encoder only"""
 
+        # Set primary device (CUBLAS_STATUS_NOT_INITIALIZED)
+        torch.cuda.set_device(device)
+
         # Load model
         patch_encoder, patch_encoder_img_transforms, _, _ = model_utils.load_model(
             model_name, device
@@ -98,6 +101,10 @@ class MultiProcessPipeline(Pipeline):
         """
         Function to process models that are patch_encoders & text_encoders.
         """
+
+        # Set primary device (CUBLAS_STATUS_NOT_INITIALIZED)
+        torch.cuda.set_device(device)
+
         # Load model
         vision_encoder, img_transforms, text_encoder, tokenizer = (
             model_utils.load_model(model_name, device)
@@ -166,6 +173,8 @@ class MultiProcessPipeline(Pipeline):
         """
         Function to process models that are patch_encoders & text_encoders. Along with their slide_encoders
         """
+        # Set primary device (CUBLAS_STATUS_NOT_INITIALIZED)
+        torch.cuda.set_device(device)
 
         # Get names
         patch_encoder_name, slide_encoder_name = model_names.split("-")
@@ -265,6 +274,8 @@ class MultiProcessPipeline(Pipeline):
     def process_patch_slide_only_model(
         device: str, receiver_queue: torch_mp.Queue, sender_queue: torch_mp.Queue
     ):
+        # Set primary device (CUBLAS_STATUS_NOT_INITIALIZED)
+        torch.cuda.set_device(device)
         return
 
     @staticmethod
@@ -274,6 +285,10 @@ class MultiProcessPipeline(Pipeline):
         sender_queue: torch_mp.Queue,
         **model_kwargs,
     ):
+
+        # Set primary device (CUBLAS_STATUS_NOT_INITIALIZED)
+        torch.cuda.set_device(device)
+
         # Load models
         gigapath_patch, gigapath_img_transforms, _, _ = model_utils.load_model(
             "gigapath_patch", device
@@ -544,7 +559,6 @@ class MultiProcessPipeline(Pipeline):
                             )
 
                             # Report embedding
-
                             np.save(
                                 file=os.path.join(
                                     self.store_path,
@@ -562,7 +576,7 @@ class MultiProcessPipeline(Pipeline):
                                 file=os.path.join(
                                     self.store_path,
                                     "slide_embeddings",
-                                    "gigapath_slide",
+                                    "gigapath",
                                     patch_str,
                                     slide_id,
                                 ),
@@ -689,17 +703,6 @@ class MultiProcessPipeline(Pipeline):
                         else:
                             sender_queue.put(("save",), block=True)
 
-                    # Save coords
-                    np.save(
-                        file=os.path.join(
-                            self.store_path,
-                            "coords",
-                            patch_str,
-                            ".".join(wsi_path.split(".")[:-1]),
-                        ),
-                        arr=coords_list,
-                    )
-
                     # Now we receive the embeddings, and save them, depending on what each model outputs
                     for key, receive_queue in self.receive_queues_dict.items():
                         if (
@@ -802,6 +805,17 @@ class MultiProcessPipeline(Pipeline):
                                 ),
                                 arr=patch_embeddings,
                             )
+
+                    # Save coords
+                    np.save(
+                        file=os.path.join(
+                            self.store_path,
+                            "coords",
+                            patch_str,
+                            ".".join(wsi_path.split(".")[:-1]),
+                        ),
+                        arr=coords_list,
+                    )
 
                 # If we enabled observability, export 1 more WSI processed
                 if self.directory_wsi_counter is not None:
