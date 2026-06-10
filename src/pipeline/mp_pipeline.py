@@ -1,8 +1,10 @@
 import os
 from tqdm_loggable.auto import tqdm
+from typing import Tuple, Callable
 
 import shutil
 import logging
+import traceback
 
 from config.config import REPORT_MODELS, MODEL_DICT
 
@@ -76,7 +78,8 @@ class MultiProcessPipeline(Pipeline):
                             patch_embedding_list, axis=0
                         )
 
-                    sender_queue.put(patch_embedding_list, block=True)
+                    # Patch embeddings, Slide embeddings, Report embedding
+                    sender_queue.put((patch_embedding_list, None, None), block=True)
                     patch_embedding_list = []
 
                     continue
@@ -149,7 +152,7 @@ class MultiProcessPipeline(Pipeline):
                         )
 
                     sender_queue.put(
-                        (patch_embedding_list, report_embedding), block=True
+                        (patch_embedding_list, None, report_embedding), block=True
                     )
                     patch_embedding_list = []
                     continue
@@ -322,7 +325,7 @@ class MultiProcessPipeline(Pipeline):
                     )
 
                     sender_queue.put(
-                        (patch_embedding_list, slide_embedding), block=True
+                        (patch_embedding_list, slide_embedding, None), block=True
                     )
                     patch_embedding_list = []
                     continue
@@ -449,14 +452,18 @@ class MultiProcessPipeline(Pipeline):
                     )
 
                     # Get patches, and send
-                    for coords, patch in extractor.batch_generate_patches(
-                        batch_size=self.patch_batch_size
-                    ):
-                        # Append coordinates of the patch
-                        coords_list.append(coords)
+                    try:
+                        for coords, patch in extractor.batch_generate_patches(
+                            batch_size=self.patch_batch_size
+                        ):
+                            # Append coordinates of the patch
+                            coords_list.append(coords)
 
-                        for sender_queue in self.sender_queues_dict.values():
-                            sender_queue.put((patch,), block=True)
+                            for sender_queue in self.sender_queues_dict.values():
+                                sender_queue.put((patch,), block=True)
+                    except Exception as e:
+                        logging.error(f"Error when patching {slide_id}. Skipping: {e}")
+                        continue
 
                     # Transform the coords to tensor to make torch multiprocessing serialize tensor
                     # sometimes we have observed that no patches are generated with CLAM and concatenate throws an error
@@ -484,45 +491,25 @@ class MultiProcessPipeline(Pipeline):
                         else:
                             sender_queue.put((report,), block=True)
 
-                    # Save the coords
-                    np.save(
-                        file=os.path.join(
-                            self.store_path, "coords", patch_str, slide_id
-                        ),
-                        arr=coords_list,
-                    )
-
                     # Now we receive the embeddings, and save them, depending on what each model outputs
                     for key, receive_queue in self.receive_queues_dict.items():
-                        if (
-                            key == "conchv1_5"
-                            or key == "virchow"
-                            or key == "histgen_dino"
-                        ):
-                            patch_embeddings = receive_queue.get(block=True)
+                        patch_embeddings, slide_embedding, report_embedding = (
+                            receive_queue.get(block=True)
+                        )
 
-                            # Save patch embeddings
-                            np.save(
-                                file=os.path.join(
-                                    self.store_path,
-                                    "patch_embeddings",
-                                    key,
-                                    patch_str,
-                                    slide_id,
-                                ),
-                                arr=patch_embeddings,
-                            )
-
-                        elif key == "conchv1_5-titan" or key == "virchow-prism":
-                            patch_embeddings, slide_embedding, report_embedding = (
-                                receive_queue.get(block=True)
-                            )
-
-                            # Get names
+                        if "-" in key:
                             patch_encoder_name, slide_encoder_name = key.split("-")
+                        else:
+                            patch_encoder_name = key
+                            slide_encoder_name = key
 
-                            # Save embeddings
+                        if patch_embeddings is not None:
+                            # Compute mean pool if specified
+                            if self.save_patch_mean_pool_only:
+                                patch_embeddings = patch_embeddings.mean(axis=0)
+
                             if key != "virchow-prism":
+                                # Save patch embeddings
                                 np.save(
                                     file=os.path.join(
                                         self.store_path,
@@ -535,6 +522,7 @@ class MultiProcessPipeline(Pipeline):
                                 )
                             # key == "virchow-prism"
                             elif self.model_kwargs["save_virchow_embs"]:
+                                # Save patch embeddings
                                 np.save(
                                     file=os.path.join(
                                         self.store_path,
@@ -546,6 +534,7 @@ class MultiProcessPipeline(Pipeline):
                                     arr=patch_embeddings,
                                 )
 
+                        if slide_embedding is not None:
                             # Slide embedding
                             np.save(
                                 file=os.path.join(
@@ -557,7 +546,7 @@ class MultiProcessPipeline(Pipeline):
                                 ),
                                 arr=slide_embedding,
                             )
-
+                        if report_embedding is not None:
                             # Report embedding
                             np.save(
                                 file=os.path.join(
@@ -569,45 +558,13 @@ class MultiProcessPipeline(Pipeline):
                                 arr=report_embedding,
                             )
 
-                        elif key == "gigapath":
-                            _, slide_embedding = receive_queue.get(block=True)
-
-                            np.save(
-                                file=os.path.join(
-                                    self.store_path,
-                                    "slide_embeddings",
-                                    "gigapath",
-                                    patch_str,
-                                    slide_id,
-                                ),
-                                arr=slide_embedding,
-                            )
-
-                        else:
-                            patch_embeddings, report_embedding = receive_queue.get(
-                                block=True
-                            )
-                            # Save embeddings
-                            np.save(
-                                file=os.path.join(
-                                    self.store_path,
-                                    "patch_embeddings",
-                                    key,
-                                    patch_str,
-                                    slide_id,
-                                ),
-                                arr=patch_embeddings,
-                            )
-
-                            np.save(
-                                file=os.path.join(
-                                    self.store_path,
-                                    "report_embeddings",
-                                    key,
-                                    slide_id,
-                                ),
-                                arr=report_embedding,
-                            )
+                    # Save the coords
+                    np.save(
+                        file=os.path.join(
+                            self.store_path, "coords", patch_str, slide_id
+                        ),
+                        arr=coords_list,
+                    )
 
                 # Remove temporary WSI, the whole folder
                 try:
@@ -649,6 +606,7 @@ class MultiProcessPipeline(Pipeline):
                 ):
                     # e.g. 256x256
                     patch_str = str(patch_size) + "x" + str(patch_size)
+                    slide_id = ".".join(wsi_path.split(".")[:-1])
 
                     # Check if file already exists to avoid overwriting
                     if os.path.exists(
@@ -656,7 +614,7 @@ class MultiProcessPipeline(Pipeline):
                             self.store_path,
                             "coords",
                             patch_str,
-                            ".".join(wsi_path.split(".")[:-1]) + ".npy",
+                            slide_id + ".npy",
                         )
                     ):
                         logging.warning(
@@ -674,14 +632,20 @@ class MultiProcessPipeline(Pipeline):
 
                     # Get patches, and send
                     coords_list = []
-                    for coords, patch in extractor.batch_generate_patches(
-                        batch_size=self.patch_batch_size
-                    ):
-                        # Append coordinates of the patch
-                        coords_list.append(coords)
+                    try:
+                        for coords, patch in extractor.batch_generate_patches(
+                            batch_size=self.patch_batch_size
+                        ):
+                            # Append coordinates of the patch
+                            coords_list.append(coords)
 
-                        for sender_queue in self.sender_queues_dict.values():
-                            sender_queue.put((patch,), block=True)
+                            for sender_queue in self.sender_queues_dict.values():
+                                sender_queue.put((patch,), block=True)
+                    except Exception as e:
+                        logging.error(
+                            f"Error when patching {os.path.join(directory, wsi_path)}. Skipping: {e}"
+                        )
+                        continue
 
                     # Transform the coords to tensor to make torch multiprocessing serialize tensor
                     # sometimes we have observed that no patches are generated with CLAM and concatenate throws an error
@@ -693,7 +657,7 @@ class MultiProcessPipeline(Pipeline):
                         continue
 
                     # There are no more patches left, send whatever each model needs
-                    # if you implement your own model make sure you pass the correct argumentm since there is an else
+                    # if you implement your own model make sure you pass the correct argument since there is an else
                     # and only some models are checked
                     for key, sender_queue in self.sender_queues_dict.items():
                         if key == "conchv1_5-titan" or key == "virchow-prism":
@@ -705,105 +669,69 @@ class MultiProcessPipeline(Pipeline):
 
                     # Now we receive the embeddings, and save them, depending on what each model outputs
                     for key, receive_queue in self.receive_queues_dict.items():
-                        if (
-                            key == "conchv1_5"
-                            or key == "virchow"
-                            or key == "histgen_dino"
-                        ):
-                            patch_embeddings = receive_queue.get(block=True)
+                        patch_embeddings, slide_embedding, report_embedding = (
+                            receive_queue.get(block=True)
+                        )
 
-                            # Save embeddings
-                            np.save(
-                                file=os.path.join(
-                                    self.store_path,
-                                    "patch_embeddings",
-                                    key,
-                                    patch_str,
-                                    ".".join(wsi_path.split(".")[:-1]),
-                                ),
-                                arr=patch_embeddings,
-                            )
-
-                        elif key == "conchv1_5-titan" or key == "virchow-prism":
-                            patch_embeddings, slide_embedding, report_embedding = (
-                                receive_queue.get(block=True)
-                            )
-
-                            # Get names
+                        if "-" in key:
                             patch_encoder_name, slide_encoder_name = key.split("-")
+                        else:
+                            patch_encoder_name = key
+                            slide_encoder_name = key
 
-                            # Save embeddings
+                        if patch_embeddings is not None:
+                            # Compute mean pool if specified
+                            if self.save_patch_mean_pool_only:
+                                patch_embeddings = patch_embeddings.mean(axis=0)
+
                             if key != "virchow-prism":
+                                # Save patch embeddings
                                 np.save(
                                     file=os.path.join(
                                         self.store_path,
                                         "patch_embeddings",
                                         patch_encoder_name,
                                         patch_str,
-                                        ".".join(wsi_path.split(".")[:-1]),
+                                        slide_id,
                                     ),
                                     arr=patch_embeddings,
                                 )
                             # key == "virchow-prism"
                             elif self.model_kwargs["save_virchow_embs"]:
+                                # Save patch embeddings
                                 np.save(
                                     file=os.path.join(
                                         self.store_path,
                                         "patch_embeddings",
                                         patch_encoder_name,
                                         patch_str,
-                                        ".".join(wsi_path.split(".")[:-1]),
+                                        slide_id,
                                     ),
                                     arr=patch_embeddings,
                                 )
 
+                        if slide_embedding is not None:
+                            # Slide embedding
                             np.save(
                                 file=os.path.join(
                                     self.store_path,
                                     "slide_embeddings",
                                     slide_encoder_name,
                                     patch_str,
-                                    ".".join(wsi_path.split(".")[:-1]),
+                                    slide_id,
                                 ),
                                 arr=slide_embedding,
                             )
-
+                        if report_embedding is not None:
+                            # Report embedding
                             np.save(
                                 file=os.path.join(
                                     self.store_path,
                                     "report_embeddings",
                                     slide_encoder_name,
-                                    ".".join(wsi_path.split(".")[:-1]),
+                                    slide_id,
                                 ),
                                 arr=report_embedding,
-                            )
-
-                        elif key == "gigapath":
-                            _, slide_embedding = receive_queue.get(block=True)
-
-                            np.save(
-                                file=os.path.join(
-                                    self.store_path,
-                                    "slide_embeddings",
-                                    "gigapath_slide",
-                                    patch_str,
-                                    ".".join(wsi_path.split(".")[:-1]),
-                                ),
-                                arr=slide_embedding,
-                            )
-
-                        else:
-                            patch_embeddings, _ = receive_queue.get(block=True)
-                            # Save embeddings
-                            np.save(
-                                file=os.path.join(
-                                    self.store_path,
-                                    "patch_embeddings",
-                                    key,
-                                    patch_str,
-                                    ".".join(wsi_path.split(".")[:-1]),
-                                ),
-                                arr=patch_embeddings,
                             )
 
                     # Save coords
@@ -812,7 +740,7 @@ class MultiProcessPipeline(Pipeline):
                             self.store_path,
                             "coords",
                             patch_str,
-                            ".".join(wsi_path.split(".")[:-1]),
+                            slide_id,
                         ),
                         arr=coords_list,
                     )
@@ -857,36 +785,24 @@ class MultiProcessPipeline(Pipeline):
 
                 # Now we receive the embeddings, and save them, depending on what each model outputs
                 for key, receive_queue in self.receive_queues_dict.items():
-                    if key == "conchv1_5-titan" or key == "virchow-prism":
-                        _, _, report_embedding = receive_queue.get(block=True)
+                    if "-" in key:
                         _, slide_encoder_name = key.split("-")
-
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "report_embeddings",
-                                slide_encoder_name,
-                                report_id,
-                            ),
-                            arr=report_embedding,
-                        )
-
-                    elif key in REPORT_MODELS:
-                        _, report_embedding = receive_queue.get(block=True)
-
-                        # Save report
-                        np.save(
-                            file=os.path.join(
-                                self.store_path,
-                                "report_embeddings",
-                                key,
-                                report_id,
-                            ),
-                            arr=report_embedding,
-                        )
-
                     else:
+                        slide_encoder_name = key
+
+                    if slide_encoder_name not in REPORT_MODELS:
                         continue
+
+                    _, _, report_embedding = receive_queue.get(block=True)
+                    np.save(
+                        file=os.path.join(
+                            self.store_path,
+                            "report_embeddings",
+                            slide_encoder_name,
+                            report_id,
+                        ),
+                        arr=report_embedding,
+                    )
 
                 logging.info(
                     f"Report {report_id} processed: ({report_idx + 1} / {len(self.report_dataframe)})"
@@ -967,62 +883,70 @@ class MultiProcessPipeline(Pipeline):
             p.start()
             processes.append(p)
 
-        # Process TCGA
-        if self.tcga_wsi_report_dataframe is not None:
+        try:
+            # Process TCGA
+            if self.tcga_wsi_report_dataframe is not None:
+                if self.enable_observability:
+                    self.step.set(0)
+
+                self._process_tcga()
+
+            # Process WSI Directory
+            if self.wsi_directories is not None:
+                if self.enable_observability:
+                    self.step.set(1)
+                    self.status.set(2)
+
+                self._process_wsi_directories()
+
+            # Process Report DataFrame
+            if self.report_dataframe is not None:
+                if self.enable_observability:
+                    self.step.set(2)
+                    self.status.set(2)
+
+                self._process_report_dataframe()
+        except Exception:
+            logging.critical(
+                f"CRITICAL ERROR - MAIN PROCESS DIED {traceback.format_exc()}"
+            )
+
+        finally:
+            # Join threads
+            for sender_queue in self.sender_queues_dict.values():
+                sender_queue.put(None)
+
+            for p in processes:
+                p.join()
+
+            logging.info("Threads terminated gracefully")
+
             if self.enable_observability:
-                self.step.set(0)
+                self.status.set(3)
 
-            self._process_tcga()
+                # Prometheus doesn't have time to scrape the pipeline finishing, we push to gateway
+                if (
+                    self.push_gateway_url is not None
+                    and self.push_gateway_job is not None
+                ):
+                    push_to_gateway(
+                        gateway=self.push_gateway_url,
+                        job=self.push_gateway_job,
+                        registry=self.registry,
+                    )
 
-        # Process WSI Directory
-        if self.wsi_directories is not None:
-            if self.enable_observability:
-                self.step.set(1)
-                self.status.set(2)
-
-            self._process_wsi_directories()
-
-        # TODO: Join processes that do not have a text encoder to avoid having them sitting idly
-        # before processing report dataframe
-        if self.report_dataframe is not None:
-            if self.enable_observability:
-                self.step.set(2)
-                self.status.set(2)
-
-            self._process_report_dataframe()
-
-        # Join threads
-        for sender_queue in self.sender_queues_dict.values():
-            sender_queue.put(None)
-
-        for p in processes:
-            p.join()
-
-        logging.info("Threads terminated gracefully")
-
-        # Prometheus doesn't have time to scrape the pipeline finishing, we push to gateway
-        if self.enable_observability:
-            self.status.set(3)
-
-            if self.push_gateway_url is not None and self.push_gateway_job is not None:
-                push_to_gateway(
-                    gateway=self.push_gateway_url,
-                    job=self.push_gateway_job,
-                    registry=self.registry,
-                )
-
-        # Finally, remove temporary folder
-        shutil.rmtree(self.pipeline_temp_path)
+            # Finally, remove temporary folder
+            shutil.rmtree(self.pipeline_temp_path)
 
         return
 
 
-def get_function_references(model_name: str) -> None:
+def get_function_references(model_name: str) -> Tuple[Callable, Callable, Callable]:
     """
     Get the embedding and tokenizing functions depending on the model
 
     :param model_name: The model name
-    :type model: str
+    :type model_name: str
     :raises NotImplementedError: Model is not available
     """
 

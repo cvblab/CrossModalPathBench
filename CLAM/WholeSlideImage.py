@@ -18,6 +18,7 @@ from CLAM.util_classes import (
 
 Image.MAX_IMAGE_PIXELS = 933120000
 
+import logging
 
 class WholeSlideImage(object):
     def __init__(self, path):
@@ -405,10 +406,15 @@ class WholeSlideImage(object):
                 ):  # point not inside contour and its associated holes
                     continue
 
+                try:
+                    patch_PIL = self.wsi.read_region(
+                        (x, y), patch_level, (patch_size, patch_size)
+                    ).convert("RGB")
+                except Exception as e:
+                    logging.error(f"Critical error when reading at region {x, y} on slide {self.name} - {e}")
+                    continue
+
                 count += 1
-                patch_PIL = self.wsi.read_region(
-                    (x, y), patch_level, (patch_size, patch_size)
-                ).convert("RGB")
                 if custom_downsample > 1:
                     patch_PIL = patch_PIL.resize((target_patch_size, target_patch_size))
 

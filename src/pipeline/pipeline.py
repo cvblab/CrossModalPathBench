@@ -129,6 +129,10 @@ class Pipeline:
             "musk_retrieval": kwargs.get("musk_retrieval", False),
             "save_virchow_embs": kwargs.get("save_virchow_embs", True),
         }
+
+        self.save_patch_mean_pool_only = kwargs.get("save_patch_mean_pool_only", False)
+        logging.info(f"Save mean pooling only - {self.save_patch_mean_pool_only}")
+
         # Virchow in models to use but not save embeddings? - Warning
         if (
             not self.model_kwargs["save_virchow_embs"]
@@ -792,28 +796,36 @@ class Pipeline:
                         elif vision_encoder is None:
                             break
 
-                        for coords, patch in extractor.batch_generate_patches(
-                            batch_size=self.patch_batch_size
-                        ):
-                            # Append coordinates of the patch
-                            coords_list.append(coords)
+                        try:
+                            for coords, patch in extractor.batch_generate_patches(
+                                batch_size=self.patch_batch_size
+                            ):
+                                # Append coordinates of the patch
+                                coords_list.append(coords)
 
-                            patch_embedding = self.embed_img(
-                                vision_encoder, patch, self.device
+                                patch_embedding = self.embed_img(
+                                    vision_encoder, patch, self.device
+                                )
+                                patch_embedding_list.append(patch_embedding)
+                        except Exception as e:
+                            logging.error(
+                                f"Error when patching {slide_id}. Skipping: {e}"
                             )
-                            patch_embedding_list.append(patch_embedding)
+                            continue
 
                         # Store coordinates, patch embeddings and report embeddings
                         # First, create np arrays by stacking the lists, sometimes we have observed that no patches are generated with CLAM
                         try:
                             coords_list = np.concatenate(coords_list, axis=0)
+                            patch_embedding_list = np.concatenate(
+                                patch_embedding_list, axis=0
+                            )
                         except Exception as e:
                             logging.error(f"Error when building coords. Skipping: {e}")
                             continue
 
-                        patch_embedding_list = np.concatenate(
-                            patch_embedding_list, axis=0
-                        )
+                        if self.save_patch_mean_pool_only:
+                            patch_embedding_list = patch_embedding_list.mean(axis=0)
 
                         # Store coords and embeddings
                         np.save(
@@ -903,6 +915,7 @@ class Pipeline:
 
                         # e.g. 256x256
                         patch_str = str(patch_size) + "x" + str(patch_size)
+                        slide_id = ".".join(wsi_path.split(".")[:-1])
 
                         # Check if file already exists to avoid overwriting
                         if os.path.exists(
@@ -910,7 +923,7 @@ class Pipeline:
                                 self.store_path,
                                 "coords",
                                 patch_str,
-                                ".".join(wsi_path.split(".")[:-1]) + ".npy",
+                                slide_id + ".npy",
                             )
                         ):
                             logging.info(
@@ -929,7 +942,7 @@ class Pipeline:
                                 None,
                                 None,
                                 patch_str,
-                                ".".join(wsi_path.split(".")[:-1]),
+                                slide_id,
                                 self.device,
                             )
                             continue
@@ -942,7 +955,7 @@ class Pipeline:
                                 None,
                                 patch_size,
                                 patch_str,
-                                ".".join(wsi_path.split(".")[:-1]),
+                                slide_id,
                                 self.device,
                             )
                             continue
@@ -951,28 +964,39 @@ class Pipeline:
                             self.process_gigapath_slide(
                                 patch_size,
                                 patch_str,
-                                ".".join(wsi_path.split(".")[:-1]),
+                                slide_id,
                                 self.device,
                             )
                             continue
 
-                        for coords, patch in extractor.batch_generate_patches(
-                            batch_size=self.patch_batch_size
-                        ):
-                            # Append coordinates of the patch
-                            coords_list.append(coords)
+                        try:
+                            for coords, patch in extractor.batch_generate_patches(
+                                batch_size=self.patch_batch_size
+                            ):
+                                # Append coordinates of the patch
+                                coords_list.append(coords)
 
-                            patch_embedding = self.embed_img(
-                                vision_encoder, patch, self.device
+                                patch_embedding = self.embed_img(
+                                    vision_encoder, patch, self.device
+                                )
+                                patch_embedding_list.append(patch_embedding)
+
+                        except Exception as e:
+                            logging.error(
+                                f"Error when patching {slide_id}. Skipping: {e}"
                             )
-                            patch_embedding_list.append(patch_embedding)
+                            continue
 
                         # Store coordinates, patch embeddings and report embeddings
                         # First, create np arrays by stacking the lists
-                        coords_list = np.concatenate(coords_list, axis=0)
-                        patch_embedding_list = np.concatenate(
-                            patch_embedding_list, axis=0
-                        )
+                        try:
+                            coords_list = np.concatenate(coords_list, axis=0)
+                            patch_embedding_list = np.concatenate(
+                                patch_embedding_list, axis=0
+                            )
+                        except Exception as e:
+                            logging.error(f"Error when building coords. Skipping: {e}")
+                            continue
 
                         # Store coords and embeddings
                         np.save(
@@ -980,10 +1004,13 @@ class Pipeline:
                                 self.store_path,
                                 "coords",
                                 patch_str,
-                                ".".join(wsi_path.split(".")[:-1]),
+                                slide_id,
                             ),
                             arr=coords_list,
                         )
+
+                        if self.save_patch_mean_pool_only:
+                            patch_embedding_list = patch_embedding_list.mean(axis=0)
 
                         np.save(
                             file=os.path.join(
@@ -991,7 +1018,7 @@ class Pipeline:
                                 "patch_embeddings",
                                 model_name,
                                 patch_str,
-                                ".".join(wsi_path.split(".")[:-1]),
+                                slide_id,
                             ),
                             arr=patch_embedding_list,
                         )

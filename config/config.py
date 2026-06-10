@@ -411,6 +411,10 @@ class PipelineSettings(BaseSettings):
     musk_retrieval: Optional[bool] = Field(default=False, alias="MUSK_RETRIEVAL")
     # Save Virchow embeddings or not (they take a lot of space, and Virchow is only used as feature extractor). Used if virchow-prism is used
     save_virchow_embs: Optional[bool] = Field(default=True, alias="SAVE_VIRCHOW_EMBS")
+    # For the patch encoders, save the mean pooling vector instead of all the patch embeddings
+    save_patch_mean_pool_only: Optional[bool] = Field(
+        default=False, alias="SAVE_PATCH_MEAN_POOL_ONLY"
+    )
     # Arguments for GDCWrapper
     max_retries: Optional[int] = Field(default=10, alias="MAX_RETRIES")
 
