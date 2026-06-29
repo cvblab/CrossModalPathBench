@@ -170,45 +170,54 @@ class GenPipeline(Pipeline):
                     logging.error(f"Unexpected path {wsi_path}, skipping")
                     continue
 
-                # Extract patches
-                pe = PatchExtractor(
-                    wsi_path=wsi_path,
-                    patch_size=1024,
-                    force_downsample=self.force_downsample,
-                )
-
-                # In the official example they extract patches at 10x, even if we force it, here we make sure it's a correct one
-                if (
-                    int(
-                        pe.wsi.getOpenSlide().properties.get(
-                            openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
-                        )
+                try:
+                    # Extract patches
+                    pe = PatchExtractor(
+                        wsi_path=wsi_path,
+                        patch_size=1024,
+                        force_downsample=self.force_downsample,
                     )
-                    == 40
-                ):
-                    pe.patch_params["custom_downsample"] = 4
-                elif (
-                    int(
-                        pe.wsi.getOpenSlide().properties.get(
-                            openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
+
+                    # In the official example they extract patches at 10x, even if we force it, here we make sure it's a correct one
+                    if (
+                        int(
+                            pe.wsi.getOpenSlide().properties.get(
+                                openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
+                            )
                         )
+                        == 40
+                    ):
+                        pe.patch_params["custom_downsample"] = 4
+                    elif (
+                        int(
+                            pe.wsi.getOpenSlide().properties.get(
+                                openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
+                            )
+                        )
+                        == 20
+                    ):
+                        pe.patch_params["custom_downsample"] = 2
+
+                    # Get all patches
+                    patches_list = []
+                    for _, patch in pe._patch_generator():
+                        patches_list.append(to_pil(patch.squeeze(0)))
+
+                    # Generate report
+                    report = self.generate_function(
+                        model,
+                        tokenizer,
+                        patches_list,
+                        self.device,
                     )
-                    == 20
-                ):
-                    pe.patch_params["custom_downsample"] = 2
+                except Exception as e:
+                    logging.error(f"Error when patching or generating, SKIPPING {e}")
 
-                # Get all patches
-                patches_list = []
-                for _, patch in pe._patch_generator():
-                    patches_list.append(to_pil(patch.squeeze(0)))
+                    # Clear memory
+                    gc.collect()
+                    torch.cuda.empty_cache()
 
-                # Generate report
-                report = self.generate_function(
-                    model,
-                    tokenizer,
-                    patches_list,
-                    self.device,
-                )
+                    continue
 
                 # Clear memory
                 gc.collect()
@@ -285,44 +294,55 @@ class GenPipeline(Pipeline):
                     total=len(wsis_to_compute),
                     desc="Generating reports with medgemma",
                 ):
-                    # Patching, MedGemma is supposed to patch at 896x896, but we keep it at 1024
-                    pe = PatchExtractor(
-                        wsi_path=os.path.join(directory, wsi_path),
-                        patch_size=1024,
-                        force_downsample=self.force_downsample,
-                    )
-                    # In the official example they extract patches at 10x, even if we force it, here we make sure it's a correct one
-                    if (
-                        int(
-                            pe.wsi.getOpenSlide().properties.get(
-                                openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
-                            )
+                    try:
+                        # Patching, MedGemma is supposed to patch at 896x896, but we keep it at 1024
+                        pe = PatchExtractor(
+                            wsi_path=os.path.join(directory, wsi_path),
+                            patch_size=1024,
+                            force_downsample=self.force_downsample,
                         )
-                        == 40
-                    ):
-                        pe.patch_params["custom_downsample"] = 4
-                    elif (
-                        int(
-                            pe.wsi.getOpenSlide().properties.get(
-                                openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
+                        # In the official example they extract patches at 10x, even if we force it, here we make sure it's a correct one
+                        if (
+                            int(
+                                pe.wsi.getOpenSlide().properties.get(
+                                    openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
+                                )
                             )
+                            == 40
+                        ):
+                            pe.patch_params["custom_downsample"] = 4
+                        elif (
+                            int(
+                                pe.wsi.getOpenSlide().properties.get(
+                                    openslide.PROPERTY_NAME_OBJECTIVE_POWER, -1
+                                )
+                            )
+                            == 20
+                        ):
+                            pe.patch_params["custom_downsample"] = 2
+
+                        # Get all patches
+                        patches_list = []
+                        for _, patch in pe._patch_generator():
+                            patches_list.append(to_pil(patch.squeeze(0)))
+
+                        # Generate report
+                        report = self.generate_function(
+                            model,
+                            tokenizer,
+                            patches_list,
+                            self.device,
                         )
-                        == 20
-                    ):
-                        pe.patch_params["custom_downsample"] = 2
+                    except Exception as e:
+                        logging.error(
+                            f"Error when patching or generating, SKIPPING {e}"
+                        )
 
-                    # Get all patches
-                    patches_list = []
-                    for _, patch in pe._patch_generator():
-                        patches_list.append(to_pil(patch.squeeze(0)))
+                        # Clear memory
+                        gc.collect()
+                        torch.cuda.empty_cache()
 
-                    # Generate report
-                    report = self.generate_function(
-                        model,
-                        tokenizer,
-                        patches_list,
-                        self.device,
-                    )
+                        continue
 
                     # Clear memory
                     gc.collect()
@@ -338,7 +358,7 @@ class GenPipeline(Pipeline):
                         data={"slide_id": slide_ids_list, "medgemma": report_list}
                     ).to_csv(
                         os.path.join(
-                            self.store_path, "wsi_directory_medgemma_reports.csv"
+                            self.store_path, "wsi_directories_medgemma_reports.csv"
                         ),
                         index=False,
                     )

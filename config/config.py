@@ -15,6 +15,12 @@ from pydantic import Field, field_validator, ValidationInfo
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from huggingface_hub import login as hf_login
 
+# PIL Decompression bomb check, TODO: Add as kwarg
+from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = 3012987447
+
+
 # Add Root Dir for correct relative imports
 ROOT_DIR = Path(__file__).parent.parent
 DATA_PATH = Path(__file__).parent.parent.parent

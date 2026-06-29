@@ -55,7 +55,6 @@ git clone https://github.com/CVBLab/MMPathReview
 cd MMPathReview
 docker build -t <name>:<tag> .
 docker run -it --ipc=host --gpus <devices> <name>:<tag>
-...
 ```
 
 ## How to implement your own models
@@ -155,12 +154,10 @@ If the model processes patches and text then use ```process_patch_text_model```.
 If you are implementing and patch-slide model that also processes text then the target functions becomes ```process_patch_slide_text_model```.
 ```python
 def begin():
-    ...
     for i in range(len(self.models_to_use)):
-        ...
         elif model == "my_model":
             p = torch_mp.Process(
-                target=self.process_patch_slide_text_model, # Change this to your model
+                target=self.process_patch_slide_text_model, # Change this according to your model
                 args=(
                     self.devices[i],
                     model,
@@ -169,6 +166,4 @@ def begin():
                 ),
                 kwargs=self.model_kwargs,
             )
-        ...
-    ...
 ```

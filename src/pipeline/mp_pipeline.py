@@ -21,6 +21,7 @@ from torch import from_numpy as torch_from_numpy
 import torch.multiprocessing as torch_mp
 
 import numpy as np
+import pandas as pd
 
 from prometheus_client import push_to_gateway
 
@@ -390,9 +391,15 @@ class MultiProcessPipeline(Pipeline):
                 # Some slide uuids might be None (no file available)
                 if slide_uuid is None:
                     wsi_count += 1
-                    logging.warning(
+                    logging.error(
                         f"Skipping {slide_id} - file unavailable ({wsi_count} / {len(self.tcga_wsi_report_dataframe)})"
                     )
+
+                    # Add error
+                    self.errors["slide_id"].append(slide_id)
+                    self.errors["error"].append("File unavailable")
+                    if self.error_counter is not None:
+                        self.error_counter.inc(1)
                     continue
 
                 wsi_path = os.path.join(
@@ -443,16 +450,16 @@ class MultiProcessPipeline(Pipeline):
                         )
                         continue
 
-                    coords_list = []
-                    extractor = PatchExtractor(
-                        wsi_path=wsi_path,
-                        patch_size=patch_size,
-                        force_patching_at_20x=self.force_patching_at_20x,
-                        force_downsample=self.force_downsample,
-                    )
-
-                    # Get patches, and send
                     try:
+                        extractor = PatchExtractor(
+                            wsi_path=wsi_path,
+                            patch_size=patch_size,
+                            force_patching_at_20x=self.force_patching_at_20x,
+                            force_downsample=self.force_downsample,
+                        )
+
+                        # Get patches, and send
+                        coords_list = []
                         for coords, patch in extractor.batch_generate_patches(
                             batch_size=self.patch_batch_size
                         ):
@@ -461,17 +468,19 @@ class MultiProcessPipeline(Pipeline):
 
                             for sender_queue in self.sender_queues_dict.values():
                                 sender_queue.put((patch,), block=True)
-                    except Exception as e:
-                        logging.error(f"Error when patching {slide_id}. Skipping: {e}")
-                        continue
 
-                    # Transform the coords to tensor to make torch multiprocessing serialize tensor
-                    # sometimes we have observed that no patches are generated with CLAM and concatenate throws an error
-                    try:
+                        # Transform the coords to tensor to make torch multiprocessing serialize tensor
+                        # sometimes we have observed that no patches are generated with CLAM and concatenate throws an error
                         coords_list = np.concatenate(coords_list, axis=0)
                         coords = torch_from_numpy(coords_list)
                     except Exception as e:
                         logging.error(f"Error when building coords. Skipping: {e}")
+
+                        # Add error
+                        self.errors["slide_id"].append(slide_id)
+                        self.errors["error"].append(f"{e}")
+                        if self.error_counter is not None:
+                            self.error_counter.inc(1)
                         continue
 
                     # There are no more patches left, send whatever each model needs
@@ -621,18 +630,17 @@ class MultiProcessPipeline(Pipeline):
                             f"{wsi_path} exists at {self.store_path}/coords/{patch_str}, SKIPPING"
                         )
                         continue
-
-                    # Make PatchExtractor
-                    extractor = PatchExtractor(
-                        wsi_path=os.path.join(directory, wsi_path),
-                        patch_size=patch_size,
-                        force_patching_at_20x=self.force_patching_at_20x,
-                        force_downsample=self.force_downsample,
-                    )
-
-                    # Get patches, and send
-                    coords_list = []
                     try:
+                        # Make PatchExtractor
+                        extractor = PatchExtractor(
+                            wsi_path=os.path.join(directory, wsi_path),
+                            patch_size=patch_size,
+                            force_patching_at_20x=self.force_patching_at_20x,
+                            force_downsample=self.force_downsample,
+                        )
+
+                        # Get patches, and send
+                        coords_list = []
                         for coords, patch in extractor.batch_generate_patches(
                             batch_size=self.patch_batch_size
                         ):
@@ -641,19 +649,21 @@ class MultiProcessPipeline(Pipeline):
 
                             for sender_queue in self.sender_queues_dict.values():
                                 sender_queue.put((patch,), block=True)
-                    except Exception as e:
-                        logging.error(
-                            f"Error when patching {os.path.join(directory, wsi_path)}. Skipping: {e}"
-                        )
-                        continue
 
-                    # Transform the coords to tensor to make torch multiprocessing serialize tensor
-                    # sometimes we have observed that no patches are generated with CLAM and concatenate throws an error
-                    try:
+                        # Transform the coords to tensor to make torch multiprocessing serialize tensor
+                        # sometimes we have observed that no patches are generated with CLAM and concatenate throws an error
                         coords_list = np.concatenate(coords_list, axis=0)
                         coords = torch_from_numpy(coords_list)
                     except Exception as e:
-                        logging.error(f"Error when building coords. Skipping: {e}")
+                        logging.error(
+                            f"Error when building patching / building coords. Skipping: {e}"
+                        )
+
+                        # Add error
+                        self.errors["slide_id"].append(slide_id)
+                        self.errors["error"].append(f"{e}")
+                        if self.error_counter is not None:
+                            self.error_counter.inc(1)
                         continue
 
                     # There are no more patches left, send whatever each model needs
@@ -913,6 +923,10 @@ class MultiProcessPipeline(Pipeline):
 
         finally:
             # Join threads
+            for receiver_queue in self.receive_queues_dict.values():
+                while not receiver_queue.empty():
+                    receiver_queue.get()
+
             for sender_queue in self.sender_queues_dict.values():
                 sender_queue.put(None)
 
@@ -934,6 +948,17 @@ class MultiProcessPipeline(Pipeline):
                         job=self.push_gateway_job,
                         registry=self.registry,
                     )
+
+                # Close prometheus server
+                self.prom_server.shutdown()
+                self.prom_server.server_close()
+                self.prom_thread.join()
+
+            # Save errors
+            if not self.errors:
+                pd.DataFrame(data=self.errors).to_csv(
+                    os.path.join(self.store_path, "pipeline_errors.csv", index=False)
+                )
 
             # Finally, remove temporary folder
             shutil.rmtree(self.pipeline_temp_path)

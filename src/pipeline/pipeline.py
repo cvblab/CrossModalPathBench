@@ -29,6 +29,7 @@ from config.config import (
 import torch
 from torch import from_numpy as torch_from_numpy
 import numpy as np
+import pandas as pd
 
 # Clean memory
 import gc
@@ -115,14 +116,13 @@ class Pipeline:
 
         # Slides Downloaded from TCGA are temporarily stored here
         self.pipeline_temp_path = "/pipeline_temp"
-
         self.patch_sizes = patch_sizes
+        self.device = devices[0]  # For the sequential pipeline we only use 1 device
+
+        # PatchExtractor
         self.patch_batch_size = patch_batch_size
         self.force_patching_at_20x = kwargs.get("force_patching_at_20x", False)
         self.force_downsample = kwargs.get("force_downsample", -1)
-        self.slide_batch_size = kwargs.get("slide_batch_size", 8)
-        self.max_workers = kwargs.get("max_workers", 2)
-        self.device = devices[0]  # For the sequential pipeline we only use 1 device
 
         # Model kwargs
         self.model_kwargs = {
@@ -148,7 +148,13 @@ class Pipeline:
 
         # Arguments for GDCWrapper
         self.max_retries = kwargs.get("max_retries", 10)
+        self.slide_batch_size = kwargs.get("slide_batch_size", 8)
+        self.max_workers = kwargs.get("max_workers", 2)
 
+        # Error tracking
+        self.errors = {"slide_id": [], "error": []}
+
+        # Observability
         self.enable_observability = enable_observability
         if self.enable_observability:
             self.registry = CollectorRegistry()
@@ -197,7 +203,7 @@ class Pipeline:
 
             self.push_gateway_url = kwargs.get("push_gateway_url")
             self.push_gateway_job = kwargs.get("push_gateway_job")
-            start_http_server(
+            self.prom_server, self.prom_thread = start_http_server(
                 port=exporter_port,
                 addr=kwargs.get("bind_address"),
                 registry=self.registry,
@@ -663,9 +669,17 @@ class Pipeline:
                 # Some slide uuids might be None (no file available)
                 if slide_uuid is None:
                     wsi_count += 1
-                    logging.info(
+                    logging.error(
                         f"Skipping {slide_id} - file unavailable ({wsi_count} / {len(self.tcga_wsi_report_dataframe)})"
                     )
+
+                    # Add error
+                    self.errors["slide_id"].append(slide_id)
+                    self.errors["error"].append(
+                        "EmptyHitList - File unavailable in GDC"
+                    )
+                    if self.error_counter is not None:
+                        self.error_counter.inc(1)
                     continue
 
                 wsi_path = os.path.join(
@@ -748,55 +762,51 @@ class Pipeline:
                             )
                             continue
 
-                        coords_list, patch_embedding_list = [], []
-                        extractor = PatchExtractor(
-                            wsi_path=wsi_path,
-                            patch_size=patch_size,
-                            img_transforms=img_transforms,
-                            force_patching_at_20x=self.force_patching_at_20x,
-                            force_downsample=self.force_downsample,
-                        )
-
-                        logging.info(
-                            f"Index: {wsi_count}, current model {model_name}, patch_size {patch_str}"
-                        )
-
-                        # Before call batch_generate_patches(), we process PRISM, TITAN and gigapath_slide separately, because we gave img_transforms = None
-                        if model_name == "prism":
-                            self.process_prism(
-                                vision_encoder,
-                                text_encoder,
-                                tokenizer,
-                                report,
-                                patch_str,
-                                slide_id,
-                                self.device,
-                            )
-                            continue
-
-                        elif model_name == "titan":
-                            self.process_titan(
-                                vision_encoder,
-                                text_encoder,
-                                tokenizer,
-                                report,
-                                patch_size,
-                                patch_str,
-                                slide_id,
-                                self.device,
-                            )
-                            continue
-
-                        elif model_name == "gigapath_slide":
-                            self.process_gigapath_slide(
-                                patch_size, patch_str, slide_id, self.device
-                            )
-                            continue
-
-                        elif vision_encoder is None:
-                            break
-
                         try:
+                            coords_list, patch_embedding_list = [], []
+                            extractor = PatchExtractor(
+                                wsi_path=wsi_path,
+                                patch_size=patch_size,
+                                img_transforms=img_transforms,
+                                force_patching_at_20x=self.force_patching_at_20x,
+                                force_downsample=self.force_downsample,
+                            )
+
+                            # Before call batch_generate_patches(), we process PRISM, TITAN and gigapath_slide separately, because we gave img_transforms = None
+                            if model_name == "prism":
+                                self.process_prism(
+                                    vision_encoder,
+                                    text_encoder,
+                                    tokenizer,
+                                    report,
+                                    patch_str,
+                                    slide_id,
+                                    self.device,
+                                )
+                                continue
+
+                            elif model_name == "titan":
+                                self.process_titan(
+                                    vision_encoder,
+                                    text_encoder,
+                                    tokenizer,
+                                    report,
+                                    patch_size,
+                                    patch_str,
+                                    slide_id,
+                                    self.device,
+                                )
+                                continue
+
+                            elif model_name == "gigapath_slide":
+                                self.process_gigapath_slide(
+                                    patch_size, patch_str, slide_id, self.device
+                                )
+                                continue
+
+                            elif vision_encoder is None:
+                                break
+
                             for coords, patch in extractor.batch_generate_patches(
                                 batch_size=self.patch_batch_size
                             ):
@@ -807,21 +817,23 @@ class Pipeline:
                                     vision_encoder, patch, self.device
                                 )
                                 patch_embedding_list.append(patch_embedding)
-                        except Exception as e:
-                            logging.error(
-                                f"Error when patching {slide_id}. Skipping: {e}"
-                            )
-                            continue
 
-                        # Store coordinates, patch embeddings and report embeddings
-                        # First, create np arrays by stacking the lists, sometimes we have observed that no patches are generated with CLAM
-                        try:
+                            # Store coordinates, patch embeddings and report embeddings
+                            # First, create np arrays by stacking the lists, sometimes we have observed that no patches are generated with CLAM
                             coords_list = np.concatenate(coords_list, axis=0)
                             patch_embedding_list = np.concatenate(
                                 patch_embedding_list, axis=0
                             )
                         except Exception as e:
-                            logging.error(f"Error when building coords. Skipping: {e}")
+                            logging.error(
+                                f"Error when patching /  building coords. Skipping: {e}"
+                            )
+
+                            # Add error
+                            self.errors["slide_id"].append(slide_id)
+                            self.errors["error"].append(f"{e}")
+                            if self.error_counter is not None:
+                                self.error_counter.inc(1)
                             continue
 
                         if self.save_patch_mean_pool_only:
@@ -904,15 +916,6 @@ class Pipeline:
                 ):
                     # Generate patches and embed
                     for patch_size in self.patch_sizes:
-                        coords_list, patch_embedding_list = [], []
-                        extractor = PatchExtractor(
-                            wsi_path=os.path.join(directory, wsi_path),
-                            patch_size=patch_size,
-                            img_transforms=img_transforms,
-                            force_patching_at_20x=self.force_patching_at_20x,
-                            force_downsample=self.force_downsample,
-                        )
-
                         # e.g. 256x256
                         patch_str = str(patch_size) + "x" + str(patch_size)
                         slide_id = ".".join(wsi_path.split(".")[:-1])
@@ -931,45 +934,50 @@ class Pipeline:
                             )
                             continue
 
-                        logging.info(
-                            f"Index: {idx + 1}, current model {model_name}, patch_size {patch_str}"
-                        )
-
-                        if model_name == "prism":
-                            self.process_prism(
-                                vision_encoder,
-                                None,
-                                None,
-                                None,
-                                patch_str,
-                                slide_id,
-                                self.device,
-                            )
-                            continue
-
-                        elif model_name == "titan":
-                            self.process_titan(
-                                vision_encoder,
-                                None,
-                                None,
-                                None,
-                                patch_size,
-                                patch_str,
-                                slide_id,
-                                self.device,
-                            )
-                            continue
-
-                        elif model_name == "gigapath_slide":
-                            self.process_gigapath_slide(
-                                patch_size,
-                                patch_str,
-                                slide_id,
-                                self.device,
-                            )
-                            continue
-
                         try:
+                            coords_list, patch_embedding_list = [], []
+                            extractor = PatchExtractor(
+                                wsi_path=os.path.join(directory, wsi_path),
+                                patch_size=patch_size,
+                                img_transforms=img_transforms,
+                                force_patching_at_20x=self.force_patching_at_20x,
+                                force_downsample=self.force_downsample,
+                            )
+
+                            if model_name == "prism":
+                                self.process_prism(
+                                    vision_encoder,
+                                    None,
+                                    None,
+                                    None,
+                                    patch_str,
+                                    slide_id,
+                                    self.device,
+                                )
+                                continue
+
+                            elif model_name == "titan":
+                                self.process_titan(
+                                    vision_encoder,
+                                    None,
+                                    None,
+                                    None,
+                                    patch_size,
+                                    patch_str,
+                                    slide_id,
+                                    self.device,
+                                )
+                                continue
+
+                            elif model_name == "gigapath_slide":
+                                self.process_gigapath_slide(
+                                    patch_size,
+                                    patch_str,
+                                    slide_id,
+                                    self.device,
+                                )
+                                continue
+
                             for coords, patch in extractor.batch_generate_patches(
                                 batch_size=self.patch_batch_size
                             ):
@@ -981,21 +989,23 @@ class Pipeline:
                                 )
                                 patch_embedding_list.append(patch_embedding)
 
-                        except Exception as e:
-                            logging.error(
-                                f"Error when patching {slide_id}. Skipping: {e}"
-                            )
-                            continue
-
-                        # Store coordinates, patch embeddings and report embeddings
-                        # First, create np arrays by stacking the lists
-                        try:
+                            # Store coordinates, patch embeddings and report embeddings
+                            # First, create np arrays by stacking the lists
                             coords_list = np.concatenate(coords_list, axis=0)
                             patch_embedding_list = np.concatenate(
                                 patch_embedding_list, axis=0
                             )
                         except Exception as e:
-                            logging.error(f"Error when building coords. Skipping: {e}")
+                            logging.error(
+                                f"Error when patching / building coords. Skipping: {e}"
+                            )
+
+                            # Add error
+                            self.errors["slide_id"].append(slide_id)
+                            self.errors["error"].append(f"{e}")
+                            if self.error_counter is not None:
+                                self.error_counter.inc(1)
+
                             continue
 
                         # Store coords and embeddings
@@ -1167,6 +1177,17 @@ class Pipeline:
                     job=self.push_gateway_job,
                     registry=self.registry,
                 )
+
+            # Close prometheus server
+            self.prom_server.shutdown()
+            self.prom_server.server_close()
+            self.prom_thread.join()
+
+        # Save errors
+        if not self.errors:
+            pd.DataFrame(data=self.errors).to_csv(
+                os.path.join(self.store_path, "pipeline_errors.csv", index=False)
+            )
 
         # Finally, remove temporary folder
         shutil.rmtree(self.pipeline_temp_path)
