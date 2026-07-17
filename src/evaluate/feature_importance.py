@@ -1,10 +1,10 @@
-from typing import Tuple, Optional, Iterable, Union, List
+from typing import Optional, Sequence, Union, List, Iterable
 import os
 import io
 
 from safetensors.torch import save_file as safetensors_save_file
 from safetensors import safe_open as safetensors_safe_open
-from src.utils.utils import exclude_dimensions, keep_dimensions
+from src.utils.utils import exclude_dimensions, retain_dimensions
 
 import numpy as np
 
@@ -35,6 +35,13 @@ class FeatureAnalyzer:
         text_embeddings: torch.Tensor,
         text_labels: np.ndarray,
         device: Optional[str],
+        ablation_logic: Optional[Sequence[str]] = [
+            "Agnostic",
+            "Class_Aware",
+            "Multi_Agnostic",
+        ],
+        num_negatives: Optional[int] = 3,
+        negatives_temperature: Optional[float] = 0.25,
         plots_path: Optional[str] = None,
         export_path: Optional[str] = None,
         load_attr_path: Optional[str] = None,
@@ -42,11 +49,15 @@ class FeatureAnalyzer:
         """
         Constructor method of FeatureAnalyzer
 
-        :param img_embeddings: Image embeddings, a tensor of shape [N_imgs, D] (number of images, embedding dimension)
-        :param img_labels: Image labels, a numpy array of shape [N]
-        :param text_embeddings: Text embeddings, a tensor of shape [N_text, D] (number of texts, embedding dimension)
-        :param text_labels: Text labels, a numpy array of shape [N]
-        :param device: Device
+        :param img_embeddings: Image embeddings, a tensor of shape [N_imgs, D] (number of images, embedding dimension).
+        :param img_labels: Image labels, a numpy array of shape [N].
+        :param text_embeddings: Text embeddings, a tensor of shape [N_text, D] (number of texts, embedding dimension).
+        :param text_labels: Text labels, a numpy array of shape [N].
+        :param device: Device.
+        :param ablation_logic: Which ablation logics to compute \n
+        -   Agnostic: Compute Image-Text pair attribution using the hard negative as the closest datapoint to the anchor that is not part of the pair.
+        -   Class_Aware: Compute Image-Text pair attribution using the hard negative as the closest datapoint to the anchor from a different class of the image or the text
+        -   Multi_Agnostic: Compute Image-Text pair attribution using #'num_negatives' hard negatives as the closest datapoint to the anchor that is not part of the pair.
         :param plots_path: Path where plots will be stored
         :param export_path: Path where computations will be exported.
         :param load_attr_path: Path to pre-computed attributions, in case you already have them to avoid re-computing.
@@ -95,76 +106,31 @@ class FeatureAnalyzer:
         self.img_index.add(self.img_embeddings.cpu().numpy().astype(np.float32))
         self.text_index.add(self.text_embeddings.cpu().numpy().astype(np.float32))
 
-        # Similarity matrix
-        self.similarity_matrix = None
+        # Logics, parse and check
+        self.ablation_logic = [elem.lower().title() for elem in ablation_logic]
+        if any(
+            [
+                elem not in ["Agnostic", "Class_Aware", "Multi_Agnostic"]
+                for elem in self.ablation_logic
+            ]
+        ):
+            raise ValueError(
+                f"Ablation logics {self.ablation_logic} not recognized, please use {['Agnostic', 'Class_Aware', 'Multi_Agnostic']}"
+            )
 
-        # ContrastiveWrapper for captum
-        self.model = ContrastiveWrapper().to(device)
-        self.ig = IntegratedGradients(self.model)
+        # MultiFeatureAttribution
+        self.num_negatives = num_negatives
+        self.negatives_temperature = negatives_temperature
 
-        # Attributions
-        self.attributions_computed, self.class_aware_attributions_computed = (
-            False,
-            False,
-        )
-        self.sign_attributions_computed, self.class_aware_sign_attributions_computed = (
-            False,
-            False,
-        )
+        # ContrastiveFeatureAttribution for Agnostic and Class_Aware
+        self.contrastive_feat_attr = ContrastiveFeatureAttribution().to(device)
+        self.contrastive_ig = IntegratedGradients(self.contrastive_feat_attr)
 
-        self.i2t_attributions, self.t2i_attributions = None, None
-        self.i2t_pos_attributions, self.t2i_pos_attributions = None, None
-        self.i2t_neg_attributions, self.t2i_neg_attributions = None, None
-        self.i2t_net_attributions, self.t2i_net_attributions = None, None
-        self.i2t_abs_attributions, self.t2i_abs_attributions = None, None
-
-        self.class_aware_i2t_attributions, self.class_aware_t2i_attributions = (
-            None,
-            None,
-        )
-        self.class_aware_i2t_pos_attributions, self.class_aware_t2i_pos_attributions = (
-            None,
-            None,
-        )
-        self.class_aware_i2t_neg_attributions, self.class_aware_t2i_neg_attributions = (
-            None,
-            None,
-        )
-        self.class_aware_i2t_net_attributions, self.class_aware_t2i_net_attributions = (
-            None,
-            None,
-        )
-        self.class_aware_i2t_abs_attributions, self.class_aware_t2i_abs_attributions = (
-            None,
-            None,
-        )
-
-        # Top Dimensions
-        self.top_dimensions_computed = False
-        self.i2t_pos_idx, self.i2t_neg_idx, self.i2t_net_idx, self.i2t_abs_idx = (
-            None,
-            None,
-            None,
-            None,
-        )
-        self.t2i_pos_idx, self.t2i_neg_idx, self.t2i_net_idx, self.t2i_abs_idx = (
-            None,
-            None,
-            None,
-            None,
-        )
-        (
-            self.class_aware_i2t_pos_idx,
-            self.class_aware_i2t_neg_idx,
-            self.class_aware_i2t_net_idx,
-            self.class_aware_i2t_abs_idx,
-        ) = None, None, None, None
-        (
-            self.class_aware_t2i_pos_idx,
-            self.class_aware_t2i_neg_idx,
-            self.class_aware_t2i_net_idx,
-            self.class_aware_t2i_abs_idx,
-        ) = None, None, None, None
+        # MultiFeatureAttribution for Multi_Agnostic
+        self.multi_feat_attr = MultiFeatureAttribution(
+            temperature=self.negatives_temperature
+        ).to(device)
+        self.multi_ig = IntegratedGradients(self.multi_feat_attr)
 
         # PCA reduced embeddings
         self.pca_computed = False
@@ -205,10 +171,8 @@ class FeatureAnalyzer:
         """
         Saves everything computed into the specified save_path
         """
-        if not self.attributions_computed:
-            self.compute_attributions()
 
-        if not self.top_dimensions_computed:
+        if not hasattr(self, "top_dimensions_computed"):
             self.compute_top_dimensions()
 
         # Get attributions and dimensions, we filter since the attributes we want to save have "i2t" or "t2i" in the name
@@ -220,19 +184,20 @@ class FeatureAnalyzer:
 
         # Add control variables
         export_dict["top_dimensions_computed"] = torch.tensor(
-            self.top_dimensions_computed, dtype=torch.bool
+            getattr(self, "top_dimensions_computed", False), dtype=torch.bool
         )
-        export_dict["attributions_computed"] = torch.tensor(
-            self.attributions_computed, dtype=torch.bool
+        export_dict["agnostic_attributions_computed"] = torch.tensor(
+            getattr(self, "agnostic_attributions_computed", False), dtype=torch.bool
         )
         export_dict["class_aware_attributions_computed"] = torch.tensor(
-            self.class_aware_attributions_computed, dtype=torch.bool
+            getattr(self, "class_aware_attributions_computed", False), dtype=torch.bool
+        )
+        export_dict["multi_agnostic_attributions_computed"] = torch.tensor(
+            getattr(self, "multi_agnostic_attributions_computed", False),
+            dtype=torch.bool,
         )
         export_dict["sign_attributions_computed"] = torch.tensor(
-            self.sign_attributions_computed, dtype=torch.bool
-        )
-        export_dict["class_aware_sign_attributions_computed"] = torch.tensor(
-            self.class_aware_sign_attributions_computed, dtype=torch.bool
+            getattr(self, "sign_attributions_computed", False), dtype=torch.bool
         )
 
         if self.export_path is not None:
@@ -315,7 +280,7 @@ class FeatureAnalyzer:
         hard_neg_txt = self.text_embeddings[hard_neg_idx : hard_neg_idx + 1]
 
         # We attribute the score gap to the query_img dimensions
-        attributions = self.ig.attribute(
+        attributions = self.contrastive_ig.attribute(
             inputs=query_img,
             additional_forward_args=(ground_truth_txt, hard_neg_txt),
             n_steps=100,  # Number of integration steps
@@ -345,7 +310,7 @@ class FeatureAnalyzer:
         hard_neg_img = self.img_embeddings[hard_neg_idx : hard_neg_idx + 1]
 
         # We attribute the score gap to the query_text dimensions
-        attributions = self.ig.attribute(
+        attributions = self.contrastive_ig.attribute(
             inputs=query_text,
             additional_forward_args=(ground_truth_img, hard_neg_img),
             n_steps=100,  # Number of integration steps
@@ -378,7 +343,7 @@ class FeatureAnalyzer:
         hard_neg_txt = self.text_embeddings[hard_neg_idx : hard_neg_idx + 1]
 
         # We attribute the score gap to the query_img dimensions
-        attributions = self.ig.attribute(
+        attributions = self.contrastive_ig.attribute(
             inputs=query_img,
             additional_forward_args=(ground_truth_txt, hard_neg_txt),
             n_steps=100,  # Number of integration steps
@@ -411,7 +376,7 @@ class FeatureAnalyzer:
         hard_neg_img = self.img_embeddings[hard_neg_idx : hard_neg_idx + 1]
 
         # We attribute the score gap to the query_img dimensions
-        attributions = self.ig.attribute(
+        attributions = self.contrastive_ig.attribute(
             inputs=query_text,
             additional_forward_args=(ground_truth_img, hard_neg_img),
             n_steps=100,  # Number of integration steps
@@ -422,25 +387,20 @@ class FeatureAnalyzer:
     def compute_multi_i2t_importance(
         self,
         k: int,
-        temperature: float,
         query_idx: int,
         query_img: torch.Tensor,
         ground_truth_text: torch.Tensor,
     ) -> torch.Tensor:
 
         # Get Top K+1 from FAISS (in case ground truth is in the top results)
-        _, indices = self.text_index.search(query_img.detach().numpy(), k=k + 1)
+        _, indices = self.text_index.search(query_img.detach().cpu().numpy(), k=k + 1)
 
         # Filter out the Ground Truth from the 'Negatives' list
         # We want exactly 'k' negatives that are NOT the ground truth
         neg_indices = [idx for idx in indices[0] if idx != query_idx][:k]
         neg_txt_samples = self.text_embeddings[neg_indices].unsqueeze(0)
 
-        # Compute Attribution
-        mc_wrapper = MultiContrastiveWrapper(temperature=temperature)
-        ig = IntegratedGradients(mc_wrapper)
-
-        attributions = ig.attribute(
+        attributions = self.multi_ig.attribute(
             inputs=query_img,
             additional_forward_args=(ground_truth_text, neg_txt_samples),
             n_steps=100,
@@ -451,25 +411,20 @@ class FeatureAnalyzer:
     def compute_multi_t2i_importance(
         self,
         k: int,
-        temperature: float,
         query_idx: int,
         query_text: torch.Tensor,
         ground_truth_img: torch.Tensor,
     ) -> torch.Tensor:
 
         # Get Top K+1 from FAISS (in case ground truth is in the top results)
-        _, indices = self.img_index.search(query_text.detach().numpy(), k=k + 1)
+        _, indices = self.img_index.search(query_text.detach().cpu().numpy(), k=k + 1)
 
         # Filter out the Ground Truth from the 'Negatives' list
         # We want exactly 'k' negatives that are NOT the ground truth
         neg_indices = [idx for idx in indices[0] if idx != query_idx][:k]
         neg_txt_samples = self.img_embeddings[neg_indices].unsqueeze(0)
 
-        # Compute Attribution
-        mc_wrapper = MultiContrastiveWrapper(temperature=temperature)
-        ig = IntegratedGradients(mc_wrapper)
-
-        attributions = ig.attribute(
+        attributions = self.multi_ig.attribute(
             inputs=query_text,
             additional_forward_args=(ground_truth_img, neg_txt_samples),
             n_steps=100,
@@ -477,15 +432,15 @@ class FeatureAnalyzer:
 
         return attributions
 
-    def compute_recall_importance(self) -> None:
+    def compute_agnostic_recall_importance(self) -> None:
         """
-        Computes I2T and T2I recall feature importance
+        Computes I2T and T2I recall feature importance for ablation_logic == "Agnostic"
         """
         i2t_attributions, t2i_attributions = [], []
 
         # I2T recall feature importance
         for query_idx in tqdm(
-            range(self.num_imgs), total=self.num_imgs, desc="Computing I2T..."
+            range(self.num_imgs), total=self.num_imgs, desc="Computing Agnostic I2T..."
         ):
             # Get query and ground truth
             query_img = self.img_embeddings[query_idx : query_idx + 1].requires_grad_(
@@ -501,7 +456,7 @@ class FeatureAnalyzer:
 
         # T2I recall feature importance
         for query_idx in tqdm(
-            range(self.num_text), total=self.num_text, desc="Computing T2I..."
+            range(self.num_text), total=self.num_text, desc="Computing Agnostic T2I..."
         ):
             # Get query and ground truth
             query_text = self.text_embeddings[query_idx : query_idx + 1].requires_grad_(
@@ -515,27 +470,29 @@ class FeatureAnalyzer:
             )
             t2i_attributions.append(attribution)
 
-        self.i2t_attributions = torch.cat(i2t_attributions, dim=0).detach()
-        self.t2i_attributions = torch.cat(t2i_attributions, dim=0).detach()
+        self.agnostic_i2t_attributions = torch.cat(i2t_attributions, dim=0).detach()
+        self.agnostic_t2i_attributions = torch.cat(t2i_attributions, dim=0).detach()
 
         # Set attributions to computed
-        self.attributions_computed = True
+        self.agnostic_attributions_computed = True
 
         return
 
     def compute_class_aware_recall_importance(self) -> None:
         """
-        Computes I2T and T2I recall feature importance being class aware
+        Computes I2T and T2I recall feature importance for ablation_logic == "Class_Aware"
         """
 
         # First compute similarity matrix
-        self.compute_similaity_matrix()
+        if not hasattr(self, "similarity_matrix"):
+            self.compute_similaity_matrix()
 
         class_aware_i2t_attributions, class_aware_t2i_attributions = [], []
-
         # I2T recall feature importance
         for query_idx in tqdm(
-            range(self.num_imgs), total=self.num_imgs, desc="Computing I2T..."
+            range(self.num_imgs),
+            total=self.num_imgs,
+            desc="Computing Class_Aware I2T...",
         ):
             # Get query and ground truth
             query_img = self.img_embeddings[query_idx : query_idx + 1].requires_grad_(
@@ -551,7 +508,9 @@ class FeatureAnalyzer:
 
         # T2I recall feature importance
         for query_idx in tqdm(
-            range(self.num_text), total=self.num_text, desc="Computing T2I..."
+            range(self.num_text),
+            total=self.num_text,
+            desc="Computing Class_Aware T2I...",
         ):
             # Get query and ground truth
             query_text = self.text_embeddings[query_idx : query_idx + 1].requires_grad_(
@@ -577,20 +536,19 @@ class FeatureAnalyzer:
 
         return
 
-    def compute_multi_recall_importance(
-        self, k: int, temperature: float
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    def compute_multi_recall_importance(self) -> None:
         """
-        Computes I2T and T2I recall feature importance
-
-        :returns i2t_attributions, t2i_attributions: I2T and T2I feature importance tensors
-        :rtype: Tuple[torch.Tensor, torch.Tensor]
+        Computes I2T and T2I recall feature importance for ablation logic == "Multi_Agnostic"
+        :param num_negatives: Number of hard negatives to use
+        :param temperature: Temperature for the LogSumExp of Positive + Hard Negatives
         """
         i2t_attributions, t2i_attributions = [], []
 
         # I2T recall feature importance
         for query_idx in tqdm(
-            range(self.num_imgs), total=self.num_imgs, desc="Computing Multi I2T..."
+            range(self.num_imgs),
+            total=self.num_imgs,
+            desc="Computing Multi_Agnostic I2T...",
         ):
             # Get query and ground truth
             query_img = self.img_embeddings[query_idx : query_idx + 1].requires_grad_(
@@ -600,13 +558,15 @@ class FeatureAnalyzer:
 
             # Get attributions
             attribution = self.compute_multi_i2t_importance(
-                k, temperature, query_idx, query_img, ground_truth_txt
+                self.num_negatives, query_idx, query_img, ground_truth_txt
             )
             i2t_attributions.append(attribution)
 
         # T2I recall feature importance
         for query_idx in tqdm(
-            range(self.num_text), total=self.num_text, desc="Computing Multi T2I..."
+            range(self.num_text),
+            total=self.num_text,
+            desc="Computing Multi_Agnostic T2I...",
         ):
             # Get query and ground truth
             query_text = self.text_embeddings[query_idx : query_idx + 1].requires_grad_(
@@ -616,170 +576,108 @@ class FeatureAnalyzer:
 
             # Get attributions
             attribution = self.compute_multi_t2i_importance(
-                k, temperature, query_idx, query_text, ground_truth_img
+                self.num_negatives, query_idx, query_text, ground_truth_img
             )
             t2i_attributions.append(attribution)
 
-        return torch.cat(i2t_attributions, dim=0).detach(), torch.cat(
+        self.multi_agnostic_i2t_attributions = torch.cat(
+            i2t_attributions, dim=0
+        ).detach()
+        self.multi_agnostic_t2i_attributions = torch.cat(
             t2i_attributions, dim=0
         ).detach()
 
-    def get_attributions(self, logic: str = "all") -> dict[str, torch.Tensor]:
-        """
-        Returns raw, positive, negative, net and absolute attribution for I2T and T2I in a dictionary
-
-        :returns: i2t_attributions, i2t_pos_attributions, i2t_neg_attributions, i2t_net_attributions, i2t_abs_attributions, t2i_attributions, t2i_pos_attributions, t2i_neg_attributions, t2i_net_attributions, t2i_abs_attributions
-        :rtype: dict[str, torch.Tensor]
-        """
-
-        if logic not in ["naive", "class_aware", "all"]:
-            logic = "all"
-
-        if logic == "naive":
-            return {
-                "i2t_attributions": self.i2t_attributions,
-                "i2t_pos_attributions": self.i2t_pos_attributions,
-                "i2t_neg_attributions": self.i2t_neg_attributions,
-                "i2t_net_attributions": self.i2t_net_attributions,
-                "i2t_abs_attributions": self.i2t_abs_attributions,
-                "t2i_attributions": self.t2i_attributions,
-                "t2i_pos_attributions": self.t2i_pos_attributions,
-                "t2i_neg_attributions": self.t2i_neg_attributions,
-                "t2i_net_attributions": self.t2i_net_attributions,
-                "t2i_abs_attributions": self.t2i_abs_attributions,
-            }
-
-        elif logic == "class_aware":
-            return {
-                "class_aware_i2t_attributions": self.class_aware_i2t_attributions,
-                "class_aware_i2t_pos_attributions": self.class_aware_i2t_pos_attributions,
-                "class_aware_i2t_neg_attributions": self.class_aware_i2t_neg_attributions,
-                "class_aware_i2t_net_attributions": self.class_aware_i2t_net_attributions,
-                "class_aware_i2t_abs_attributions": self.class_aware_i2t_abs_attributions,
-                "class_aware_t2i_attributions": self.class_aware_t2i_attributions,
-                "class_aware_t2i_pos_attributions": self.class_aware_t2i_pos_attributions,
-                "class_aware_t2i_neg_attributions": self.class_aware_t2i_neg_attributions,
-                "class_aware_t2i_net_attributions": self.class_aware_t2i_net_attributions,
-                "class_aware_t2i_abs_attributions": self.class_aware_t2i_abs_attributions,
-            }
-
-        elif logic == "all":
-            return {
-                "i2t_attributions": self.i2t_attributions,
-                "i2t_pos_attributions": self.i2t_pos_attributions,
-                "i2t_neg_attributions": self.i2t_neg_attributions,
-                "i2t_net_attributions": self.i2t_net_attributions,
-                "i2t_abs_attributions": self.i2t_abs_attributions,
-                "t2i_attributions": self.t2i_attributions,
-                "t2i_pos_attributions": self.t2i_pos_attributions,
-                "t2i_neg_attributions": self.t2i_neg_attributions,
-                "t2i_net_attributions": self.t2i_net_attributions,
-                "t2i_abs_attributions": self.t2i_abs_attributions,
-                "class_aware_i2t_attributions": self.class_aware_i2t_attributions,
-                "class_aware_i2t_pos_attributions": self.class_aware_i2t_pos_attributions,
-                "class_aware_i2t_neg_attributions": self.class_aware_i2t_neg_attributions,
-                "class_aware_i2t_net_attributions": self.class_aware_i2t_net_attributions,
-                "class_aware_i2t_abs_attributions": self.class_aware_i2t_abs_attributions,
-                "class_aware_t2i_attributions": self.class_aware_t2i_attributions,
-                "class_aware_t2i_pos_attributions": self.class_aware_t2i_pos_attributions,
-                "class_aware_t2i_neg_attributions": self.class_aware_t2i_neg_attributions,
-                "class_aware_t2i_net_attributions": self.class_aware_t2i_net_attributions,
-                "class_aware_t2i_abs_attributions": self.class_aware_t2i_abs_attributions,
-            }
+        # Set attributions to computed
+        self.multi_agnostic_attributions_computed = True
+        return
 
     def compute_attributions(self) -> None:
         """
-        Computes positive, negative, net and absolute attributions for all modes
+        Computes positive, negative, net and absolute attributions for all ablation_logic
         """
-        if not self.attributions_computed:
-            self.compute_recall_importance()
 
-        # Net Positive attributions
-        self.i2t_pos_attributions = (
-            torch.clamp(self.i2t_attributions, min=0).mean(dim=0).cpu().numpy()
-        )
-        self.t2i_pos_attributions = (
-            torch.clamp(self.t2i_attributions, min=0).mean(dim=0).cpu().numpy()
-        )
+        for ablation_log in self.ablation_logic:
+            if ablation_log == "Agnostic" and not hasattr(
+                self, "agnostic_attributions_computed"
+            ):
+                self.compute_agnostic_recall_importance()
+            elif ablation_log == "Class_Aware" and not hasattr(
+                self, "class_aware_attributions_computed"
+            ):
+                self.compute_class_aware_recall_importance()
+            elif ablation_log == "Multi_Agnostic" and not hasattr(
+                self, "multi_agnostic_attributions_computed"
+            ):
+                self.compute_multi_recall_importance()
 
-        # Net Negative attributions
-        self.i2t_neg_attributions = (
-            torch.clamp(self.i2t_attributions, max=0).mean(dim=0).cpu().numpy()
-        )
-        self.t2i_neg_attributions = (
-            torch.clamp(self.t2i_attributions, max=0).mean(dim=0).cpu().numpy()
-        )
+        # Define the prefix categories dynamically
+        categories = ["agnostic", "class_aware", "multi_agnostic"]
+        for cat in categories:
+            i2t_attr = f"{cat}_i2t_attributions"
+            t2i_attr = f"{cat}_t2i_attributions"
 
-        # Net feature importance
-        self.i2t_net_attributions = self.i2t_attributions.mean(dim=0).cpu().numpy()
-        self.t2i_net_attributions = self.t2i_attributions.mean(dim=0).cpu().numpy()
+            # Check if both parent attributions are present before computing
+            if hasattr(self, i2t_attr) and hasattr(self, t2i_attr):
+                i2t_tensor = getattr(self, i2t_attr)
+                t2i_tensor = getattr(self, t2i_attr)
 
-        # Absolute attribution
-        self.i2t_abs_attributions = (
-            torch.abs(self.i2t_attributions).mean(dim=0).cpu().numpy()
-        )
-        self.t2i_abs_attributions = (
-            torch.abs(self.t2i_attributions).mean(dim=0).cpu().numpy()
-        )
+                # -----------========| Positive Attributions |=======------------
+                # Positive Attribution = Features that contribute positively towards the target without taking into account how negatively they contribute
+                setattr(
+                    self,
+                    f"{cat}_i2t_pos_attributions",
+                    torch.clamp(i2t_tensor, min=0).mean(dim=0).cpu().numpy(),
+                )
+                setattr(
+                    self,
+                    f"{cat}_t2i_pos_attributions",
+                    torch.clamp(t2i_tensor, min=0).mean(dim=0).cpu().numpy(),
+                )
+
+                # -----------========| Negative Attributions |=======------------
+                # Negative Attribution = Features that contribute negatively towards the target without taking into account how negatively they contribute
+                setattr(
+                    self,
+                    f"{cat}_i2t_neg_attributions",
+                    torch.clamp(i2t_tensor, max=0).mean(dim=0).cpu().numpy(),
+                )
+                setattr(
+                    self,
+                    f"{cat}_t2i_neg_attributions",
+                    torch.clamp(t2i_tensor, max=0).mean(dim=0).cpu().numpy(),
+                )
+
+                # -----------========| Net Attributions |=======------------
+                # Net Attribution = Features that contribute towards the target taking into account positive contribution vs negative contribution
+                # If positive_contribution > negative_contributions then the attribution then the sum of attribution in .mean() stays positive.
+                # 0 if equal and negative otherwise.
+                setattr(
+                    self,
+                    f"{cat}_i2t_net_attributions",
+                    i2t_tensor.mean(dim=0).cpu().numpy(),
+                )
+                setattr(
+                    self,
+                    f"{cat}_t2i_net_attributions",
+                    t2i_tensor.mean(dim=0).cpu().numpy(),
+                )
+
+                # -----------========| Absolute Attributions |=======------------
+                # Absolute attribution = Features that contribute without taking into account positive or negative contribution, just raw activity.
+                setattr(
+                    self,
+                    f"{cat}_i2t_abs_attributions",
+                    torch.abs(i2t_tensor).mean(dim=0).cpu().numpy(),
+                )
+                setattr(
+                    self,
+                    f"{cat}_t2i_abs_attributions",
+                    torch.abs(t2i_tensor).mean(dim=0).cpu().numpy(),
+                )
 
         # Set sign attribution to computed
         self.sign_attributions_computed = True
 
-        return
-
-    def compute_class_aware_attributions(self) -> None:
-        """
-        Computes positive, negative, net and absolute attributions for all modes
-        """
-        if not self.class_aware_attributions_computed:
-            self.compute_class_aware_recall_importance()
-
-        # Net Positive attributions
-        self.class_aware_i2t_pos_attributions = (
-            torch.clamp(self.class_aware_i2t_attributions, min=0)
-            .mean(dim=0)
-            .cpu()
-            .numpy()
-        )
-        self.class_aware_t2i_pos_attributions = (
-            torch.clamp(self.class_aware_t2i_attributions, min=0)
-            .mean(dim=0)
-            .cpu()
-            .numpy()
-        )
-
-        # Net Negative attributions
-        self.class_aware_i2t_neg_attributions = (
-            torch.clamp(self.class_aware_i2t_attributions, max=0)
-            .mean(dim=0)
-            .cpu()
-            .numpy()
-        )
-        self.class_aware_t2i_neg_attributions = (
-            torch.clamp(self.class_aware_t2i_attributions, max=0)
-            .mean(dim=0)
-            .cpu()
-            .numpy()
-        )
-
-        # Net feature importance
-        self.class_aware_i2t_net_attributions = (
-            self.class_aware_i2t_attributions.mean(dim=0).cpu().numpy()
-        )
-        self.class_aware_t2i_net_attributions = (
-            self.class_aware_t2i_attributions.mean(dim=0).cpu().numpy()
-        )
-
-        # Absolute attribution
-        self.class_aware_i2t_abs_attributions = (
-            torch.abs(self.class_aware_i2t_attributions).mean(dim=0).cpu().numpy()
-        )
-        self.class_aware_t2i_abs_attributions = (
-            torch.abs(self.class_aware_t2i_attributions).mean(dim=0).cpu().numpy()
-        )
-
-        # Set sign attribution to computed
-        self.class_aware_sign_attributions_computed = True
         return
 
     def _get_contribution_dimensions(
@@ -803,158 +701,139 @@ class FeatureAnalyzer:
         :type abs_attr: np.ndarray
         """
 
+        # Highest positive attribution first
         pos_idx = np.argsort(pos_attr)[::-1]
-        neg_idx = np.argsort(
-            neg_attr
-        )  # For negative attributions we want the lowest values first
+
+        # For negative attributions we want the lowest values (more negative contribution) first
+        neg_idx = np.argsort(neg_attr)
+
+        # Highest net contribution first
         net_idx = np.argsort(net_attr)[::-1]
+
+        # Highest activity first
         abs_idx = np.argsort(abs_attr)[::-1]
 
         return pos_idx, neg_idx, net_idx, abs_idx
 
     def compute_top_dimensions(self) -> None:
         """
-        Computes and stores the indices of the dimensions sorted by the most contribution
+        Computes and stores the indices of the dimensions sorted by the most contribution according to each mode: Positive, Negative, Net and Absolute
         """
 
-        if not self.attributions_computed:
+        if not hasattr(self, "sign_attributions_computed"):
             self.compute_attributions()
 
-        # I2T Naive
-        self.i2t_pos_idx, self.i2t_neg_idx, self.i2t_net_idx, self.i2t_abs_idx = (
-            self._get_contribution_dimensions(
-                self.i2t_pos_attributions,
-                self.i2t_neg_attributions,
-                self.i2t_net_attributions,
-                self.i2t_abs_attributions,
+        if getattr(self, "agnostic_attributions_computed", False):
+            # I2T Agnostic
+            (
+                self.agnostic_i2t_pos_idx,
+                self.agnostic_i2t_neg_idx,
+                self.agnostic_i2t_net_idx,
+                self.agnostic_i2t_abs_idx,
+            ) = self._get_contribution_dimensions(
+                self.agnostic_i2t_pos_attributions,
+                self.agnostic_i2t_neg_attributions,
+                self.agnostic_i2t_net_attributions,
+                self.agnostic_i2t_abs_attributions,
             )
-        )
 
-        # T2I Naive
-        self.t2i_pos_idx, self.t2i_neg_idx, self.t2i_net_idx, self.t2i_abs_idx = (
-            self._get_contribution_dimensions(
-                self.t2i_pos_attributions,
-                self.t2i_neg_attributions,
-                self.t2i_net_attributions,
-                self.t2i_abs_attributions,
+            # T2I Agnostic
+            (
+                self.agnostic_t2i_pos_idx,
+                self.agnostic_t2i_neg_idx,
+                self.agnostic_t2i_net_idx,
+                self.agnostic_t2i_abs_idx,
+            ) = self._get_contribution_dimensions(
+                self.agnostic_t2i_pos_attributions,
+                self.agnostic_t2i_neg_attributions,
+                self.agnostic_t2i_net_attributions,
+                self.agnostic_t2i_abs_attributions,
             )
-        )
 
-        if not self.class_aware_attributions_computed:
-            self.compute_class_aware_attributions()
+        if getattr(self, "class_aware_attributions_computed", False):
+            # I2T Class_Aware
+            (
+                self.class_aware_i2t_pos_idx,
+                self.class_aware_i2t_neg_idx,
+                self.class_aware_i2t_net_idx,
+                self.class_aware_i2t_abs_idx,
+            ) = self._get_contribution_dimensions(
+                self.class_aware_i2t_pos_attributions,
+                self.class_aware_i2t_neg_attributions,
+                self.class_aware_i2t_net_attributions,
+                self.class_aware_i2t_abs_attributions,
+            )
 
-        # I2T Class aware
-        (
-            self.class_aware_i2t_pos_idx,
-            self.class_aware_i2t_neg_idx,
-            self.class_aware_i2t_net_idx,
-            self.class_aware_i2t_abs_idx,
-        ) = self._get_contribution_dimensions(
-            self.class_aware_i2t_pos_attributions,
-            self.class_aware_i2t_neg_attributions,
-            self.class_aware_i2t_net_attributions,
-            self.class_aware_i2t_abs_attributions,
-        )
+            # T2I Class_Aware
+            (
+                self.class_aware_t2i_pos_idx,
+                self.class_aware_t2i_neg_idx,
+                self.class_aware_t2i_net_idx,
+                self.class_aware_t2i_abs_idx,
+            ) = self._get_contribution_dimensions(
+                self.class_aware_t2i_pos_attributions,
+                self.class_aware_t2i_neg_attributions,
+                self.class_aware_t2i_net_attributions,
+                self.class_aware_t2i_abs_attributions,
+            )
 
-        # T2I Class aware
-        (
-            self.class_aware_t2i_pos_idx,
-            self.class_aware_t2i_neg_idx,
-            self.class_aware_t2i_net_idx,
-            self.class_aware_t2i_abs_idx,
-        ) = self._get_contribution_dimensions(
-            self.class_aware_t2i_pos_attributions,
-            self.class_aware_t2i_neg_attributions,
-            self.class_aware_t2i_net_attributions,
-            self.class_aware_t2i_abs_attributions,
-        )
+        if getattr(self, "multi_agnostic_attributions_computed", False):
+            # I2T Multi_Agnostic
+            (
+                self.multi_agnostic_i2t_pos_idx,
+                self.multi_agnostic_i2t_neg_idx,
+                self.multi_agnostic_i2t_net_idx,
+                self.multi_agnostic_i2t_abs_idx,
+            ) = self._get_contribution_dimensions(
+                self.multi_agnostic_i2t_pos_attributions,
+                self.multi_agnostic_i2t_neg_attributions,
+                self.multi_agnostic_i2t_net_attributions,
+                self.multi_agnostic_i2t_abs_attributions,
+            )
+
+            # T2I Multi_Agnostic
+            (
+                self.multi_agnostic_t2i_pos_idx,
+                self.multi_agnostic_t2i_neg_idx,
+                self.multi_agnostic_t2i_net_idx,
+                self.multi_agnostic_t2i_abs_idx,
+            ) = self._get_contribution_dimensions(
+                self.multi_agnostic_t2i_pos_attributions,
+                self.multi_agnostic_t2i_neg_attributions,
+                self.multi_agnostic_t2i_net_attributions,
+                self.multi_agnostic_t2i_abs_attributions,
+            )
 
         # Mark dimensions as computed
         self.top_dimensions_computed = True
 
         return
 
-    def get_top_dimensions(self, mode: str, logic: str):
+    def get_top_dimensions(self) -> dict[str, np.ndarray]:
         """
-        Returns the top dimensions of a given mode and logic
-
-        :raises: ValueError: Invalid mode or logic
+        Returns the top contribution dimensions of all models and ablation logic
         """
 
-        mode = mode.upper()
-        if mode.upper() not in ["I2I", "I2T", "T2I", "T2T"]:
-            raise ValueError(
-                f"{mode} not recognized, available: {['I2I', 'I2T', 'T2I', 'T2T']}"
-            )
-
-        logic = logic.lower()
-        if logic not in ["naive", "class_aware"]:
-            raise ValueError(
-                f"{logic} not recognized, available {['naive', 'class_aware']}"
-            )
-
-        if not self.top_dimensions_computed:
+        if not hasattr(self, "top_dimensions_computed"):
             self.compute_top_dimensions()
 
-        # There is no I2I or T2T attributions, therefore we return both I2T and T2I
-        if mode == "I2I" or mode == "T2T":
-            if logic == "naive":
-                return {
-                    "i2t_pos_idx": self.i2t_pos_idx,
-                    "i2t_neg_idx": self.i2t_neg_idx,
-                    "i2t_net_idx": self.i2t_net_idx,
-                    "i2t_abs_idx": self.i2t_abs_idx,
-                    "t2i_pos_idx": self.t2i_pos_idx,
-                    "t2i_neg_idx": self.t2i_neg_idx,
-                    "t2i_net_idx": self.t2i_net_idx,
-                    "t2i_abs_idx": self.t2i_abs_idx,
-                }
+        top_dims_dict = {}
+        for category in ["agnostic", "class_aware", "multi_agnostic"]:
+            if not hasattr(self, f"{category}_attributions_computed"):
+                continue
 
-            elif logic == "class_aware":
-                return {
-                    "class_aware_i2t_pos_idx": self.class_aware_i2t_pos_idx,
-                    "class_aware_i2t_neg_idx": self.class_aware_i2t_neg_idx,
-                    "class_aware_i2t_net_idx": self.class_aware_i2t_net_idx,
-                    "class_aware_i2t_abs_idx": self.class_aware_i2t_abs_idx,
-                    "class_aware_t2i_pos_idx": self.class_aware_t2i_pos_idx,
-                    "class_aware_t2i_neg_idx": self.class_aware_t2i_neg_idx,
-                    "class_aware_t2i_net_idx": self.class_aware_t2i_net_idx,
-                    "class_aware_t2i_abs_idx": self.class_aware_t2i_abs_idx,
-                }
+            for mode in ["pos", "neg", "net", "abs"]:
+                category_mode_i2t_str = f"{category}_i2t_{mode}_idx"
+                category_mode_t2i_str = f"{category}_t2i_{mode}_idx"
 
-        elif mode == "I2T":
-            if logic == "naive":
-                return {
-                    "i2t_pos_idx": self.i2t_pos_idx,
-                    "i2t_neg_idx": self.i2t_neg_idx,
-                    "i2t_net_idx": self.i2t_net_idx,
-                    "i2t_abs_idx": self.i2t_abs_idx,
-                }
+                top_dims_dict[category_mode_i2t_str] = getattr(
+                    self, category_mode_i2t_str
+                )
+                top_dims_dict[category_mode_t2i_str] = getattr(
+                    self, category_mode_t2i_str
+                )
 
-            elif logic == "class_aware":
-                return {
-                    "class_aware_i2t_pos_idx": self.class_aware_i2t_pos_idx,
-                    "class_aware_i2t_neg_idx": self.class_aware_i2t_neg_idx,
-                    "class_aware_i2t_net_idx": self.class_aware_i2t_net_idx,
-                    "class_aware_i2t_abs_idx": self.class_aware_i2t_abs_idx,
-                }
-
-        elif mode == "T2I":
-            if logic == "naive":
-                return {
-                    "t2i_pos_idx": self.t2i_pos_idx,
-                    "t2i_neg_idx": self.t2i_neg_idx,
-                    "t2i_net_idx": self.t2i_net_idx,
-                    "t2i_abs_idx": self.t2i_abs_idx,
-                }
-
-            elif logic == "class_aware":
-                return {
-                    "class_aware_t2i_pos_idx": self.class_aware_t2i_pos_idx,
-                    "class_aware_t2i_neg_idx": self.class_aware_t2i_neg_idx,
-                    "class_aware_t2i_net_idx": self.class_aware_t2i_net_idx,
-                    "class_aware_t2i_abs_idx": self.class_aware_t2i_abs_idx,
-                }
+        return top_dims_dict
 
     def pca_analysis(self):
         """
@@ -1007,232 +886,193 @@ class FeatureAnalyzer:
 
     def plot_top_contributions(
         self,
-        mode: str,
-        logic: str,
         file_name: str = "top_pos_neg_attribution",
         top_dimensions: Union[int, Iterable[int]] = 25,
         metadata: Optional[str] = "",
-    ):
+    ) -> None:
         """
         Computes and plots the top_dimensions that contribute the most (positively or negatively) for I2T and T2I
 
-        :param mode: Which mode to plot (I2T, T2I, I2I, T2T)
-        :param logic: Which attribution to use (naive, class_aware)
         :param file_name: Name of the file to save
         :param top_dimensions: Number of dimensions to plot
         :param metadata: A string to add to the title f'Top {top_dimensions} Most Active Dimensions ({metadata})'
 
-        :type mode: str
         :type file_name: str
         :type top_dimensions: int
         :type metadata: str
-
-        :raises ValueError: mode not one of (I2T, T2I, I2I, T2T)
         """
 
-        if mode not in ["I2T", "T2I"]:
-            raise ValueError(f"mode: {mode} not recognized, available {['I2T', 'T2I']}")
+        # Call get_top_dimensions to ensure values are computed and retrieved
+        top_dims_dict = self.get_top_dimensions()
 
-        if logic not in ["naive", "class_aware"]:
-            raise ValueError(
-                f"logic: {logic} not recognized, available {['naive', 'class_aware']}"
+        # Find all unique combinations of computed categories and directions (e.g., agnostic/i2t, class_aware/t2i)
+        combinations = set()
+        for key in top_dims_dict.keys():
+            for direction in ["i2t", "t2i"]:
+                if f"_{direction}_" in key:
+                    parts = key.split(f"_{direction}_")
+                    category = parts[0]
+                    combinations.add((category, direction))
+
+        # Dynamically plot all computed category and direction pairs
+        for category, direction in combinations:
+            mode_upper = direction.upper()
+
+            # Get attribution per mode
+            pos_attr = getattr(self, f"{category}_{direction}_pos_attributions")
+            neg_attr = getattr(self, f"{category}_{direction}_neg_attributions")
+
+            # Retrieve the pre-sorted top indices from get_top_dimensions
+            top_indices = top_dims_dict[f"{category}_{direction}_abs_idx"]
+            limit = (
+                top_dimensions
+                if isinstance(top_dimensions, int)
+                else len(list(top_dimensions))
+            )
+            top_indices = top_indices[:limit]
+
+            max_pos_attribution, max_neg_attribution = (
+                np.max(pos_attr),
+                np.min(neg_attr),
             )
 
-        # Get attribution per mode
-        if mode == "I2T":
-            if logic == "naive":
-                if not self.sign_attributions_computed:
-                    self.compute_attributions()
+            # Get the values and format
+            dims = [f"Dim {i}" for i in top_indices]
+            p_vals = pos_attr[top_indices]
+            n_vals = neg_attr[top_indices]
 
-                pos_attr = self.i2t_pos_attributions
-                neg_attr = self.i2t_neg_attributions
+            plt.figure(figsize=(12, 7))
+            plt.axhline(
+                y=max_pos_attribution,
+                color="#7570b3",
+                linestyle=":",
+                label="Max positive contribution",
+            )
+            plt.axhline(
+                y=max_neg_attribution,
+                color="#7570b3",
+                linestyle=":",
+                label="Max negative contribution",
+            )
 
-            elif logic == "class_aware":
-                if not self.class_aware_sign_attributions_computed:
-                    self.compute_class_aware_attributions()
+            # Plot both on the same axis
+            plt.bar(dims, p_vals, color="#1b9e77", label="Positive Contribution")
+            plt.bar(dims, n_vals, color="#d95f02", label="Negative Contribution")
 
-                pos_attr = self.class_aware_i2t_pos_attributions
-                neg_attr = self.class_aware_i2t_neg_attributions
-
-        elif mode == "T2I":
-            if logic == "naive":
-                if not self.sign_attributions_computed:
-                    self.compute_attributions()
-                pos_attr = self.t2i_pos_attributions
-                neg_attr = self.t2i_neg_attributions
-
-            elif logic == "class_aware":
-                if not self.class_aware_sign_attributions_computed:
-                    self.compute_class_aware_attributions()
-
-                pos_attr = self.class_aware_t2i_pos_attributions
-                neg_attr = self.class_aware_t2i_neg_attributions
-
-        total_contribution = pos_attr + np.abs(neg_attr)
-        top_indices = np.argsort(total_contribution)[::-1][:top_dimensions]
-        max_pos_attribution, max_neg_attribution = np.max(pos_attr), np.min(neg_attr)
-
-        # Get the values and format
-        dims = [f"Dim {i}" for i in top_indices]
-        p_vals = pos_attr[top_indices]
-        n_vals = neg_attr[top_indices]
-
-        plt.figure(figsize=(12, 7))
-        plt.axhline(
-            y=max_pos_attribution,
-            color="#7570b3",
-            linestyle=":",
-            label="Max positive contribution",
-        )
-        plt.axhline(
-            y=max_neg_attribution,
-            color="#7570b3",
-            linestyle=":",
-            label="Max negative contribution",
-        )
-
-        # Plot both on the same axis
-        plt.bar(dims, p_vals, color="#1b9e77", label="Positive Contribution")
-        plt.bar(dims, n_vals, color="#d95f02", label="Negative Contribution")
-
-        # Set title and stuff
-        plt.axhline(0, color="black", linewidth=1)
-        plt.xticks(rotation=45)
-        plt.ylabel("Average Global Attribution")
-        plt.title(f"Top {top_dimensions} Most Active Dimensions ({mode}) {metadata}")
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(os.path.join(self.plots_path, file_name + f"_{mode}_{logic}.png"))
-        plt.close()
-
-        return
+            # Set title and stuff
+            plt.axhline(0, color="black", linewidth=1)
+            plt.xticks(rotation=45)
+            plt.ylabel("Average Global Attribution")
+            plt.title(
+                f"Top {len(top_indices)} Most Active Dimensions ({mode_upper}) {metadata}"
+            )
+            plt.legend()
+            plt.tight_layout()
+            plt.savefig(
+                os.path.join(
+                    self.plots_path, file_name + f"_{mode_upper}_{category}.png"
+                )
+            )
+            plt.close()
 
     def plot_all_top_contributions(
         self,
-        mode: str,
-        logic: str,
         top_dimensions: int = 25,
         metadata: Optional[str] = "",
-    ):
+    ) -> None:
         """
         Computes and plots the top_dimensions that contribute the most (positively or negatively)
 
-        :param mode: Which mode to plot (I2T, T2I, I2I, T2T)
-        :param logic: Which attributions to use (naive, class_aware)
         :param top_dimensions: Number of dimensions to plot
         :param metadata: A string to add to the title f'Top {top_dimensions} ...({metadata})'
 
-        :type mode: str
-        :type logic: str
         :type top_dimensions: int
         :type metadata: str
-
         """
-        if mode not in ["I2T", "T2I"]:
-            raise ValueError(f"mode: {mode} not recognized, available {['I2T', 'T2I']}")
+        # Call get_top_dimensions to ensure values are computed and retrieved
+        top_dims_dict = self.get_top_dimensions()
 
-        if logic not in ["naive", "class_aware"]:
-            raise ValueError(
-                f"logic: {logic} not recognized, available {['naive', 'class_aware']}"
-            )
+        # Find all unique combinations of computed categories and directions (e.g., agnostic/i2t, class_aware/t2i)
+        combinations = set()
+        for key in top_dims_dict.keys():
+            for direction in ["i2t", "t2i"]:
+                if f"_{direction}_" in key:
+                    parts = key.split(f"_{direction}_")
+                    category = parts[0]
+                    combinations.add((category, direction))
 
-        # Get attribution per mode
-        if mode == "I2T":
-            if logic == "naive":
-                if not self.sign_attributions_computed:
-                    self.compute_attributions()
-
-                pos_attr = self.i2t_pos_attributions
-                neg_attr = self.i2t_neg_attributions
-                net_attr = self.i2t_net_attributions
-                abs_attr = self.i2t_abs_attributions
-
-            elif logic == "class_aware":
-                if not self.class_aware_sign_attributions_computed:
-                    self.compute_class_aware_attributions()
-
-                pos_attr = self.class_aware_i2t_pos_attributions
-                neg_attr = self.class_aware_i2t_neg_attributions
-                net_attr = self.class_aware_i2t_net_attributions
-                abs_attr = self.class_aware_i2t_abs_attributions
-
-        elif mode == "T2I":
-            if logic == "naive":
-                if not self.sign_attributions_computed:
-                    self.compute_attributions()
-
-                pos_attr = self.t2i_pos_attributions
-                neg_attr = self.t2i_neg_attributions
-                net_attr = self.t2i_net_attributions
-                abs_attr = self.t2i_abs_attributions
-
-            elif logic == "class_aware":
-                if not self.class_aware_sign_attributions_computed:
-                    self.compute_class_aware_attributions()
-
-                pos_attr = self.class_aware_t2i_pos_attributions
-                neg_attr = self.class_aware_t2i_neg_attributions
-                net_attr = self.class_aware_t2i_net_attributions
-                abs_attr = self.class_aware_t2i_abs_attributions
-
-        # Formatting of plots, hardcoded
-        configs = [
-            (
-                pos_attr,
-                "positive_attribution",
-                "#2ecc71",
-                "Positive Contributors",
-                False,
-            ),
-            (
-                neg_attr,
-                "negative_attribution",
-                "#ff4d4d",
-                "Negative Contributors",
-                True,
-            ),
-            (net_attr, "net_attribution", "#3498db", "Net Impact", False),
-            (abs_attr, "absolute_attribution", "#9b59b6", "Feature Activity", False),
-        ]
-
-        # Helper func styling axes of plot
+        # Helper func for styling axes of plot
         def style_ax(ax: plt.Axes, title: str):
             ax.set_title(title, fontweight="bold", fontsize=16, pad=20)
             ax.grid(axis="x", linestyle="--", alpha=0.3)
             ax.tick_params(axis="both", which="major", labelsize=11)
 
-        for attr, file_name, color, title_text, sort_asc in configs:
-            # Find Indices of top dimensions
-            if sort_asc:
-                # For negative attributions we want the lowest values first
-                idx = np.argsort(attr)[:top_dimensions]
+        # Dynamically plot all computed category and direction pairs
+        for category, direction in combinations:
+            mode_upper = direction.upper()
 
-                # Reverse to show the most negative at the top of the barh chart
+            # Get attribution per mode
+            pos_attr = getattr(self, f"{category}_{direction}_pos_attributions")
+            neg_attr = getattr(self, f"{category}_{direction}_neg_attributions")
+            net_attr = getattr(self, f"{category}_{direction}_net_attributions")
+            abs_attr = getattr(self, f"{category}_{direction}_abs_attributions")
+
+            # Formatting of plots, hardcoded
+            configs = [
+                (
+                    pos_attr,
+                    "pos",
+                    "positive_attribution",
+                    "#2ecc71",
+                    "Positive Contributors",
+                ),
+                (
+                    neg_attr,
+                    "neg",
+                    "negative_attribution",
+                    "#ff4d4d",
+                    "Negative Contributors",
+                ),
+                (net_attr, "net", "net_attribution", "#3498db", "Net Impact"),
+                (
+                    abs_attr,
+                    "abs",
+                    "absolute_attribution",
+                    "#9b59b6",
+                    "Feature Activity",
+                ),
+            ]
+
+            for attr, mode_suffix, file_name, color, title_text in configs:
+                # Find Indices of top dimensions directly from precomputed top dimensions dict
+                idx_key = f"{category}_{direction}_{mode_suffix}_idx"
+                idx = top_dims_dict[idx_key][:top_dimensions]
+
+                # Reverse to show the most important contributor at the top of the barh chart
+                # (Matplotlib plots the last list elements at the top of barh)
                 idx = idx[::-1]
-            else:
-                # For the rest we want the highest values
-                idx = np.argsort(attr)[-top_dimensions:]
 
-            # Create plot
-            plt.figure(figsize=(10, 8))
-            ax = plt.gca()
+                # Create plot
+                plt.figure(figsize=(10, 8))
+                ax = plt.gca()
 
-            labels = [f"D{i}" for i in idx]
-            ax.barh(labels, attr[idx], color=color, edgecolor="black", alpha=0.8)
+                labels = [f"D{i}" for i in idx]
+                ax.barh(labels, attr[idx], color=color, edgecolor="black", alpha=0.8)
 
-            # Set title and labels...
-            full_title = f"Top {top_dimensions} {title_text}\n{metadata}"
-            style_ax(ax, full_title)
-            plt.xlabel("Attribution Value", fontsize=12)
-            plt.tight_layout()
+                # Set title and labels...
+                full_title = f"Top {top_dimensions} {title_text}\n{metadata}"
+                style_ax(ax, full_title)
+                plt.xlabel("Attribution Value", fontsize=12)
+                plt.tight_layout()
 
-            # Save and Close
-            plt.savefig(
-                os.path.join(self.plots_path, file_name + f"_{mode}_{logic}.png"),
-                dpi=300,
-            )
-            plt.close()
-
+                # Save and Close
+                plt.savefig(
+                    os.path.join(
+                        self.plots_path, file_name + f"_{mode_upper}_{category}.png"
+                    ),
+                    dpi=300,
+                )
+                plt.close()
         return
 
     def plot_pca_variance(
@@ -1974,9 +1814,9 @@ class FeatureAnalyzer:
         title_per_plot: str = "Evolution of Recall",
         metadata: Optional[str] = "",
         modes: Iterable[str] = ["I2I", "I2T", "T2I", "T2T"],
-        logic: Iterable[str] = ["Naive", "Class_Aware"],
+        logic: Iterable[str] = ["agnostic", "class_aware", "multi_agnostic"],
         attributions: Iterable[str] = ["Positive", "Negative", "Net", "Absolute"],
-        ablation_modes: Iterable[str] = ["exclude", "keep"],
+        ablation_modes: Iterable[str] = ["exclude", "retain"],
     ) -> None:
         """
         Computes and plots the evolution of the Recall@1 score when removing or keeping
@@ -1986,13 +1826,14 @@ class FeatureAnalyzer:
         :param title_per_plot: What will be at the beginning of the title of each plot
         :param metadata: What will be added next to the title
         :param modes: Which modes to plot ("I2I", "I2T", "T2I", "T2T")
-        :param logic: Which attribution logic to plot can be more than 1 ("Naive", "Class_Aware")
-        :param attributions: Which attribution to keep or exclude ("Positive", "Negative", "Net", "Absolute")
-        :param ablation_modes: If we want to exclude and/or keep dimensions
+        :param logic: Which attribution logic to plot can be more than 1 ("agnostic", "class_aware", "multi_agnostic")
+        :param attributions: Which attribution to retain or exclude ("Positive", "Negative", "Net", "Absolute")
+        :param ablation_modes: If we want to exclude and/or retain dimensions
         """
         if not self.top_dimensions_computed:
             self.compute_top_dimensions()
 
+        # Title casing converts e.g., 'class_aware' -> 'Class_Aware', 'multi_agnostic' -> 'Multi_Agnostic'
         logic = [elem.title() for elem in logic]
         attributions = [elem.title() for elem in attributions]
         ablation_modes = [elem.lower() for elem in ablation_modes]
@@ -2066,7 +1907,13 @@ class FeatureAnalyzer:
                 "directions": ["I2T", "T2I"],
             },
         }
-        LOGIC_MAP = {"Naive": "", "Class_Aware": "class_aware_"}
+
+        LOGIC_MAP = {
+            "Agnostic": "agnostic_",
+            "Class_Aware": "class_aware_",
+            "Multi_Agnostic": "multi_agnostic_",
+        }
+
         ATTR_MAP = {
             "Positive": "pos",
             "Negative": "neg",
@@ -2089,10 +1936,18 @@ class FeatureAnalyzer:
                 dir_lower = direction.lower()
 
                 for log in logic:
+                    if not getattr(
+                        self, LOGIC_MAP[log] + "attributions_computed", False
+                    ):
+                        print(
+                            f"WARNING {log} logic has not been computed, cannot plot for mode {mode}."
+                        )
+                        continue
+
                     for ablation in ablation_modes:
                         is_exclude = ablation == "exclude"
-                        action_word = "removing" if is_exclude else "keeping"
-                        xlabel_word = "removed" if is_exclude else "kept"
+                        action_word = "excluding" if is_exclude else "retaining"
+                        xlabel_word = "excluded" if is_exclude else "retained"
 
                         recall_score_lists = []
                         valid_attributions = []
@@ -2248,8 +2103,8 @@ class FeatureAnalyzer:
 
         # Cross-Mode Global Plots
         for ablation in ablation_modes:
-            action_word = "removing" if ablation == "exclude" else "keeping"
-            xlabel_word = "removed" if ablation == "exclude" else "kept"
+            action_word = "excluding" if ablation == "exclude" else "retaining"
+            xlabel_word = "excluded" if ablation == "exclude" else "retained"
 
             for log in logic:
                 for direction in ["I2T", "T2I"]:
@@ -2335,16 +2190,16 @@ class FeatureAnalyzer:
         file_name: str,
         title_per_plot: str = "Mutual Recall Improvement",
         metadata: Optional[str] = "",
-        logic: Iterable[str] = ["Naive", "Class_Aware"],
+        logic: Iterable[str] = ["agnostic", "class_aware", "multi_agnostic"],
         attributions: Iterable[str] = ["Positive", "Negative", "Net", "Absolute"],
-        ablation_modes: Iterable[str] = ["exclude", "keep"],
+        ablation_modes: Iterable[str] = ["exclude", "retain"],
     ) -> None:
         """
         Computes and plots the evolution of Recall@1 for both I2T and T2I simultaneously
         under the EXACT SAME sequence of removed/kept dimensions, highlighting and saving
         the exact dimension count that yields the maximum combined mutual improvement.
         """
-        if not self.top_dimensions_computed:
+        if not hasattr(self, "top_dimensions_computed"):
             self.compute_top_dimensions()
 
         logic = [elem.title() for elem in logic]
@@ -2355,7 +2210,14 @@ class FeatureAnalyzer:
             "I2T": {"src": "img_embeddings", "target": "text_embeddings"},
             "T2I": {"src": "text_embeddings", "target": "img_embeddings"},
         }
-        LOGIC_MAP = {"Naive": "", "Class_Aware": "class_aware_"}
+
+        # Updated mapping to align with agnostic, class-aware, and multi-agnostic patterns
+        LOGIC_MAP = {
+            "Agnostic": "agnostic_",
+            "Class_Aware": "class_aware_",
+            "Multi_Agnostic": "multi_agnostic_",
+        }
+
         ATTR_MAP = {
             "Positive": "pos",
             "Negative": "neg",
@@ -2442,14 +2304,18 @@ class FeatureAnalyzer:
 
         # Main processing loops
         for log in logic:
+            if not getattr(self, LOGIC_MAP[log] + "attributions_computed", False):
+                print(f"WARNING {log} logic has not been computed, cannot plot.")
+                continue
+
             for attr in attributions:
                 for ablation in ablation_modes:
                     is_exclude = ablation == "exclude"
-                    action_word = "removing" if is_exclude else "keeping"
-                    xlabel_word = "removed" if is_exclude else "kept"
+                    action_word = "excluding" if is_exclude else "retaining"
+                    xlabel_word = "excluded" if is_exclude else "retained"
 
                     for basis in ["I2T", "T2I"]:
-                        # 1. Compute curves
+                        # Compute curves
                         i2t_recalls = _compute_recalls(
                             eval_mode="I2T",
                             basis_direction=basis,
@@ -2465,14 +2331,14 @@ class FeatureAnalyzer:
                             ablation=ablation,
                         )
 
-                        # 2. Find baselines and improvements
+                        # Find baselines and improvements
                         init_i2t = i2t_recalls[0] if is_exclude else i2t_recalls[-1]
                         init_t2i = t2i_recalls[0] if is_exclude else t2i_recalls[-1]
 
                         i2t_gains = np.array(i2t_recalls) - init_i2t
                         t2i_gains = np.array(t2i_recalls) - init_t2i
 
-                        # 3. Calculate Mutual Mask and Max Point
+                        # Calculate Mutual Mask and Max Point
                         mutual_mask = (i2t_gains > 0) & (t2i_gains > 0)
 
                         max_mutual_idx = None
@@ -2504,7 +2370,7 @@ class FeatureAnalyzer:
                                 }
                             )
 
-                        # 4. Plotting
+                        # Plot the lines as rest of the stuff
                         plt.figure(figsize=(12, 7))
                         x_axis = list(range(self.dims))
 
@@ -2585,14 +2451,14 @@ class FeatureAnalyzer:
                         plt.close()
         return
 
-    @torch.no_grad
+    @torch.no_grad()
     def plot_confusion_matrices(
         self,
         file_name: str,
         title_per_plot: str = "Confusion Matrix",
         metadata: Optional[str] = "",
         modes: Iterable[str] = ["I2I", "I2T", "T2I", "T2T"],
-        logic: Iterable[str] = ["Naive", "Class_Aware"],
+        logic: Iterable[str] = ["agnostic", "class_aware", "multi_agnostic"],
         attributions: Iterable[str] = ["Positive", "Negative", "Net", "Absolute"],
         exclude_top_dimensions: Optional[Union[int, Iterable[int]]] = None,
         keep_top_dimensions: Optional[Union[int, Iterable[int]]] = None,
@@ -2605,7 +2471,7 @@ class FeatureAnalyzer:
         :param title_per_plot: What will be at the beginning of the title of each plot
         :param metadata: What will be added next to the title
         :param modes: Which modes to plot ("I2I", "I2T", "T2I", "T2T")
-        :param logic: Which attribution logic to plot can be more than 1 ("Naive", "Class_Aware")
+        :param logic: Which attribution logic to plot can be more than 1 ("agnostic", "class_aware", "multi_agnostic")
         :param attributions: Which attribution to keep or exclude ("Positive", "Negative", "Net", "Absolute")
         :param exclude_top_dimensions: How many dimensions to exclude (if None it will be ignored)
         :param keep_top_dimensions: How many dimensions to keep (if None it will be ignored)
@@ -2677,7 +2543,13 @@ class FeatureAnalyzer:
                 "directions": ["I2T", "T2I"],
             },
         }
-        LOGIC_MAP = {"Naive": "", "Class_Aware": "class_aware_"}
+
+        LOGIC_MAP = {
+            "Agnostic": "agnostic_",
+            "Class_Aware": "class_aware_",
+            "Multi_Agnostic": "multi_agnostic_",
+        }
+
         ATTR_MAP = {
             "Positive": "pos",
             "Negative": "neg",
@@ -2736,11 +2608,11 @@ class FeatureAnalyzer:
                                         reduced_src = src_embeddings
                                         suffix = "baseline"
                                     else:
-                                        reduced_target = keep_dimensions(
+                                        reduced_target = retain_dimensions(
                                             target_embeddings,
                                             feature_dimensions[:top_d],
                                         )
-                                        reduced_src = keep_dimensions(
+                                        reduced_src = retain_dimensions(
                                             src_embeddings,
                                             feature_dimensions[:top_d],
                                         )
@@ -2774,7 +2646,7 @@ class FeatureAnalyzer:
                                     "confusion_matrix_fig", figsize=(12, 8)
                                 ).gca()
 
-                                # Directly passing ax stops internal double-figure generation leak (thanks Gemini)
+                                # Directly passing ax stops internal double-figure generation leak
                                 _ = ConfusionMatrixDisplay.from_predictions(
                                     y_true=img_labels_np,
                                     y_pred=y_pred,
@@ -2826,9 +2698,104 @@ class FeatureAnalyzer:
         plt.close("confusion_matrix_fig")
         return
 
+    def get_best_ablations(self) -> dict:
+        """
+        Parses self.mutual_max_records to find the best performing ablation
+        (maximum combined gain) for each basis_direction and attribution.
+
+        Returns a dictionary structured as:
+        {
+            "I2T": {
+                "Positive": {
+                    "ablation_mode": "exclude",
+                    "optimal_dims": 42,
+                    "logic": "Class_Aware",
+                    "combined_gain": 0.05,
+                    "dim_indices": [...] # The actual indices to exclude/retain
+                },
+                ...
+            },
+            "T2I": { ... }
+        }
+        """
+        if not hasattr(self, "mutual_max_records") or not self.mutual_max_records:
+            self.plot_mutual_improvement_i2t_t2i(
+                file_name="Mutual_Improvement",
+            )
+
+        best_ablations = {"I2T": {}, "T2I": {}}
+
+        # Updated mapping to align with agnostic, class-aware, and multi-agnostic patterns
+        LOGIC_MAP = {
+            "Agnostic": "agnostic_",
+            "Class_Aware": "class_aware_",
+            "Multi_Agnostic": "multi_agnostic_",
+        }
+        ATTR_MAP = {
+            "Positive": "pos",
+            "Negative": "neg",
+            "Net": "net",
+            "Absolute": "abs",
+        }
+
+        for mode in ["I2T", "T2I"]:
+            for attr in ["Positive", "Negative", "Net", "Absolute"]:
+                # Find all records for this specific mode/attr combination
+                candidates = []
+                for record in self.mutual_max_records:
+                    # Clean up the attr tuple if necessary
+                    rec_attr = (
+                        record["attribution"][0]
+                        if isinstance(record["attribution"], tuple)
+                        else record["attribution"]
+                    )
+                    if record["basis_direction"] == mode and rec_attr == attr:
+                        candidates.append(record)
+
+                if not candidates:
+                    print(
+                        f"Warning: No valid records found for {mode} / {attr}. Skipping."
+                    )
+                    # Note: You can handle your k-fold baseline fallback here in your external loop
+                    # using the output of this function.
+                    continue
+
+                # If there are multiple candidates (e.g., exclude vs keep, Agnostic vs Class_Aware),
+                # pick the one with the best combined_gain
+                best_record = max(candidates, key=lambda x: x["combined_gain"])
+
+                ablation = best_record["ablation_mode"]
+                optimal_dims = best_record["optimal_dims"]
+                winning_logic = best_record["logic"]
+
+                # Fetch the exact list of dimensions dynamically based on mode, attr, AND the winning logic
+                dir_lower = mode.lower()
+                attr_name = (
+                    f"{LOGIC_MAP[winning_logic]}{dir_lower}_{ATTR_MAP[attr]}_idx"
+                )
+
+                # Grab the sorted array of indices from the class
+                dims_array = getattr(self, attr_name, [])
+
+                # Slice the array to get ONLY the optimal number of dimensions to act on
+                optimal_dim_indices = (
+                    dims_array[:optimal_dims] if optimal_dims > 0 else []
+                )
+
+                # Save the results
+                best_ablations[mode][attr] = {
+                    "ablation_mode": ablation,
+                    "optimal_dims": optimal_dims,
+                    "logic": winning_logic,
+                    "combined_gain": best_record["combined_gain"],
+                    "dim_indices": optimal_dim_indices,
+                }
+
+        return best_ablations
+
 
 # Define the Contrastive Model for Captum
-class ContrastiveWrapper(torch.nn.Module):
+class ContrastiveFeatureAttribution(torch.nn.Module):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -2840,16 +2807,16 @@ class ContrastiveWrapper(torch.nn.Module):
         return pos_sim - neg_sim
 
 
-class MultiContrastiveWrapper(torch.nn.Module):
-    def __init__(self, temperature=0.25):
+class MultiFeatureAttribution(torch.nn.Module):
+    def __init__(self, temperature: float = 0.25):
         super().__init__()
         self.temperature = temperature
 
     def forward(self, anchor_embedding, positive_embedding, negative_embeddings):
         """
-        img_emb: (1, dim)
-        pos_txt_emb: (1, dim)
-        neg_txt_embs: (1, k, dim) - Notice the extra dimension for k negatives
+        anchor_embedding: (1, dim)
+        positive_embedding: (1, dim)
+        negative_embeddings: (1, k, dim) - K negatives
         """
         # Similarity to Positive
         pos_sim = (
@@ -2863,7 +2830,7 @@ class MultiContrastiveWrapper(torch.nn.Module):
         neg_sims = neg_sims / self.temperature
 
         # Log-Probability of the positive match
-        # This is essentially the Log-Softmax: Pos - LogSumExp(Pos + Negs)
+        # This is essentially the Log-Softmax(Pos) - LogSumExp(Pos + Negs)
         # We want to know which dimensions make the Positive stand out from all the negatives
         all_sims = torch.cat([pos_sim.unsqueeze(1), neg_sims], dim=1)
         log_prob = pos_sim - torch.logsumexp(all_sims, dim=1)

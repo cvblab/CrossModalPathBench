@@ -365,7 +365,7 @@ class GenPipeline(Pipeline):
 
                     # Log one report done
                     logging.info(
-                        f"WSI {wsi_path} processed: ({wsi_count} / {len(os.listdir(directory))})"
+                        f"WSI {wsi_path} processed: ({wsi_count} / {len(wsis_to_compute)})"
                     )
 
                     if self.enable_observability:

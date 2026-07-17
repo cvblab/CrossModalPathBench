@@ -1,7 +1,7 @@
 import os
 import hashlib
 import json
-from typing import Iterable, Union
+from typing import Iterable, Union, Optional
 
 from config.config import MODEL_DICT, HASH_DICT
 
@@ -321,11 +321,11 @@ def exclude_dimensions(
         return np.ascontiguousarray(np.delete(data, dims_to_remove, axis=1))
 
 
-def keep_dimensions(
+def retain_dimensions(
     data: Union[np.ndarray, torch.Tensor], dims_to_keep: Iterable[int]
 ) -> np.ndarray:
     """
-    Keeps specific dimensions from the embedding data and removes everything else
+    Retain specific dimensions from the embedding data and removes everything else
 
     :param data: np.ndarray of shape [N, D]
     :param dims_to_keep: List of dimensions to keep
@@ -348,3 +348,86 @@ def keep_dimensions(
     # FAISS needs the array to be contiguous in memory
     elif isinstance(data, np.ndarray):
         return np.ascontiguousarray(data[:, dims_to_keep])
+
+
+def compute_overall_gain(
+    baseline_conf_matrix: np.ndarray,
+    ablated_conf_matrix: np.ndarray,
+    class_names: list,
+    title: str = "Ablation Performance Gain Heatmap",
+    normalize: bool = True,
+    save_path: Optional[str] = None,
+) -> np.ndarray:
+    """
+    Computes the delta confusion matrix (Ablated - Baseline) to show class performance shift.
+    Plots a diverging heatmap where improvements are Blue, losses are Red, and zero change is White.
+    """
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    # Cast to float to handle decimals safely during normalization
+    b_cm = baseline_conf_matrix.astype(float)
+    a_cm = ablated_conf_matrix.astype(float)
+
+    if normalize:
+        # Normalize baseline by dividing by true class sizes (row sums)
+        row_sums_b = b_cm.sum(axis=1, keepdims=True)
+        row_sums_b[row_sums_b == 0] = 1.0  # Prevent division by zero
+        b_cm_norm = b_cm / row_sums_b
+
+        # Normalize ablated
+        row_sums_a = a_cm.sum(axis=1, keepdims=True)
+        row_sums_a[row_sums_a == 0] = 1.0
+        a_cm_norm = a_cm / row_sums_a
+
+        gain_matrix = a_cm_norm - b_cm_norm
+        cbar_label = "Recall Δ (Ablated - Baseline)"
+    else:
+        gain_matrix = a_cm - b_cm
+        cbar_label = "Prediction Count Change"
+
+    # Centered color limits around exactly 0
+    max_abs = np.max(np.abs(gain_matrix))
+    if max_abs == 0:
+        max_abs = 1.0  # Fallback to avoid plotting errors
+
+    plt.figure(figsize=(10, 8))
+
+    # 'RdBu' cmap: Red for performance drops, White for 0, Blue for performance gains
+    im = plt.imshow(
+        gain_matrix, interpolation="nearest", cmap="RdBu", vmin=-max_abs, vmax=max_abs
+    )
+    plt.colorbar(im, label=cbar_label)
+
+    # Label Axes
+    tick_marks = np.arange(len(class_names))
+    plt.xticks(tick_marks, class_names, rotation=45, ha="right")
+    plt.yticks(tick_marks, class_names)
+
+    plt.title(title, fontsize=10, fontweight="bold", pad=15)
+    plt.ylabel("True Class")
+    plt.xlabel("Predicted Class")
+
+    # Annotate delta values in each grid cell
+    for i in range(gain_matrix.shape[0]):
+        for j in range(gain_matrix.shape[1]):
+            val = gain_matrix[i, j]
+
+            # Switch text color to keep labels legible over dark cell backgrounds
+            color = "white" if np.abs(val) > (max_abs * 0.5) else "black"
+
+            if normalize:
+                text_val = f"{val:+.2f}" if val != 0 else "0.00"
+            else:
+                text_val = f"{int(val):+d}" if val != 0 else "0"
+
+            plt.text(j, i, text_val, ha="center", va="center", color=color, fontsize=9)
+
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, bbox_inches="tight", dpi=300)
+        plt.close()
+    else:
+        plt.show()
+
+    return gain_matrix
