@@ -1385,7 +1385,7 @@ class FeatureAnalyzer:
         Computes t-SNE for one-modality (image, text) embeddings and plots them with a class-based legend.
 
         :param modality: The modality to plot
-        :param logic: Which attributions to use (naive, class_aware)
+        :param logic: Which attributions to use ("agnostic", "class_aware", "multi_agnostic")
         :param filter_labels: List of labels that will only be plotted.
         :param file_name: Name of the file to save
         :param title: Title to put on the plot
@@ -1414,56 +1414,36 @@ class FeatureAnalyzer:
         if modality == "image":
             embeddings = self.img_embeddings
             labels = self.img_labels
+            modality_prefix = "i2t"
         elif modality == "text":
             embeddings = self.text_embeddings
             labels = self.text_labels
+            modality_prefix = "t2i"
 
         # Ensure correct ablation logic
         logic = logic.lower().strip()
-        if logic not in ["naive", "class_aware"]:
+        valid_logics = ["class_aware", "multi_agnostic", "agnostic"]
+        if logic not in valid_logics:
             raise ValueError(
-                f"logic: {logic} not recognized, available {['naive', 'class_aware']}"
+                f"logic: '{logic}' not recognized, available {valid_logics}"
             )
 
-        if logic == "naive":
-            if not self.top_dimensions_computed:
-                self.compute_top_dimensions()
+        # Map input logic to class attribute prefix
+        logic_prefix_map = {
+            "agnostic": "agnostic_",
+            "class_aware": "class_aware_",
+            "multi_agnostic": "multi_agnostic_",
+        }
+        prefix = logic_prefix_map[logic]
 
-            if modality == "image":
-                pos_idx, neg_idx, net_idx, abs_idx = (
-                    self.i2t_pos_idx,
-                    self.i2t_neg_idx,
-                    self.i2t_net_idx,
-                    self.i2t_abs_idx,
-                )
+        if not self.top_dimensions_computed:
+            self.compute_top_dimensions()
 
-            elif modality == "text":
-                pos_idx, neg_idx, net_idx, abs_idx = (
-                    self.t2i_pos_idx,
-                    self.t2i_neg_idx,
-                    self.t2i_net_idx,
-                    self.t2i_abs_idx,
-                )
-
-        elif logic == "class_aware":
-            if not self.top_dimensions_computed:
-                self.compute_top_dimensions()
-
-            if modality == "image":
-                pos_idx, neg_idx, net_idx, abs_idx = (
-                    self.class_aware_i2t_pos_idx,
-                    self.class_aware_i2t_neg_idx,
-                    self.class_aware_i2t_net_idx,
-                    self.class_aware_i2t_abs_idx,
-                )
-
-            elif modality == "text":
-                pos_idx, neg_idx, net_idx, abs_idx = (
-                    self.class_aware_t2i_pos_idx,
-                    self.class_aware_t2i_neg_idx,
-                    self.class_aware_t2i_net_idx,
-                    self.class_aware_t2i_abs_idx,
-                )
+        # Dynamically fetch the correct index arrays
+        pos_idx = getattr(self, f"{prefix}{modality_prefix}_pos_idx")
+        neg_idx = getattr(self, f"{prefix}{modality_prefix}_neg_idx")
+        net_idx = getattr(self, f"{prefix}{modality_prefix}_net_idx")
+        abs_idx = getattr(self, f"{prefix}{modality_prefix}_abs_idx")
 
         # Subsample to prevent the plot from looking like a Jackson Pollock painting
         unique_labels = np.unique(labels)
@@ -1591,6 +1571,7 @@ class FeatureAnalyzer:
         file_name: str,
         title: str = "Multimodal Ablated Embedding Space",
         metadata: Optional[str] = "",
+        logics: Iterable[str] = ["Agnostic", "Class_Aware", "Multi_Agnostic"],
         n_samples_per_class: Optional[int] = 100,
         top_dimensions: Optional[Union[int, Iterable[int]]] = [
             1,
@@ -1610,12 +1591,13 @@ class FeatureAnalyzer:
         :param file_name: Name of the file to save
         :param title: Title to put on the plot
         :param metadata: Things to add to the title
+        :param logics: Which attribution logics to plot ("Agnostic", "Class_Aware", "Multi_Agnostic")
         :param n_samples_per_class: Max points to plot per class
         :param top_dimensions: List of number of dimensions to exclude
 
-        :type logic: str
         :type file_name: str
         :type title: str
+        :type logics: Iterable[str]
         :type n_samples_per_class: int
         :type top_dimensions: Union[int, Iterable[int]]
         """
@@ -1656,153 +1638,152 @@ class FeatureAnalyzer:
             [img_data_subset, text_data_subset], axis=0
         )
 
-        contribution_type = [
-            "Naive_Positive_Contribution_I2T",
-            "Naive_Negative_Contribution_I2T",
-            "Naive_Net_Contribution_I2T",
-            "Naive_Absolute_Contribution_I2T",
-            "Class_Aware_Positive_Contribution_I2T",
-            "Class_Aware_Negative_Contribution_I2T",
-            "Class_Aware_Net_Contribution_I2T",
-            "Class_Aware_Absolute_Contribution_I2T",
-            "Naive_Positive_Contribution_T2I",
-            "Naive_Negative_Contribution_T2I",
-            "Naive_Net_Contribution_T2I",
-            "Naive_Absolute_Contribution_T2I",
-            "Class_Aware_Positive_Contribution_T2I",
-            "Class_Aware_Negative_Contribution_T2I",
-            "Class_Aware_Net_Contribution_T2I",
-            "Class_Aware_Absolute_Contribution_T2I",
-        ]
-        feature_dims_list = [
-            self.i2t_pos_idx,
-            self.i2t_neg_idx,
-            self.i2t_net_idx,
-            self.i2t_abs_idx,
-            self.class_aware_i2t_pos_idx,
-            self.class_aware_i2t_neg_idx,
-            self.class_aware_i2t_net_idx,
-            self.class_aware_i2t_abs_idx,
-            self.t2i_pos_idx,
-            self.t2i_neg_idx,
-            self.t2i_net_idx,
-            self.t2i_abs_idx,
-            self.class_aware_t2i_pos_idx,
-            self.class_aware_t2i_neg_idx,
-            self.class_aware_t2i_net_idx,
-            self.class_aware_t2i_abs_idx,
-        ]
+        # Structural Mappings for Dynamic Resolution
+        LOGIC_MAP = {
+            "Agnostic": "agnostic_",
+            "Class_Aware": "class_aware_",
+            "Multi_Agnostic": "multi_agnostic_",
+        }
+        ATTR_MAP = {
+            "Positive": "pos",
+            "Negative": "neg",
+            "Net": "net",
+            "Absolute": "abs",
+        }
 
-        # Now, we remove dimensions from the embeddings
-        for contribution, feature_dims in zip(contribution_type, feature_dims_list):
-            # Initialize the frame list for this specific contribution loop
-            frames = []
+        logics = [log.strip().title() for log in logics]
+        attributions = ["Positive", "Negative", "Net", "Absolute"]
+        directions = ["I2T", "T2I"]
 
-            for top_d in tqdm(
-                top_dimensions,
-                desc=f"Computing Multimodal Ablated TSNE for {contribution}",
-                total=len(top_dimensions),
-            ):
-                reduced_embeddings = exclude_dimensions(
-                    combined_embeddings, feature_dims[:top_d]
-                )
+        # Main Processing Loops
+        for log in logics:
+            if log not in LOGIC_MAP:
+                continue
 
-                # Compute t-SNE
-                tsne = TSNE(
-                    n_components=2, perplexity=30, metric="cosine", random_state=42
-                )
-                res_2d = tsne.fit_transform(reduced_embeddings)
+            for direction in directions:
+                dir_lower = direction.lower()
 
-                img_2d = res_2d[: len(img_data_subset)]
-                text_2d = res_2d[len(img_data_subset) :]
+                for attr in attributions:
+                    # Resolve names and properties dynamically
+                    contribution = f"{log}_{attr}_Contribution_{direction}"
+                    attr_name = f"{LOGIC_MAP[log]}{dir_lower}_{ATTR_MAP[attr]}_idx"
+                    feature_dims = getattr(self, attr_name)
 
-                # Plot
-                plt.figure("tsne_fig", figsize=(12, 8)).clf()
-                _ = plt.figure("tsne_fig").gca()
+                    # Initialize the frame list for this specific contribution loop
+                    frames = []
 
-                unique_labels = np.unique(labels_subset)
-                palette = plt.get_cmap("tab20").colors
+                    for top_d in tqdm(
+                        top_dimensions,
+                        desc=f"Computing Multimodal Ablated TSNE for {contribution}",
+                        total=len(top_dimensions),
+                    ):
+                        reduced_embeddings = exclude_dimensions(
+                            combined_embeddings, feature_dims[:top_d]
+                        )
 
-                # Lists to store handles for the legend
-                legend_handles = []
-                legend_labels = []
+                        # Compute t-SNE
+                        tsne = TSNE(
+                            n_components=2,
+                            perplexity=30,
+                            metric="cosine",
+                            random_state=42,
+                        )
+                        res_2d = tsne.fit_transform(reduced_embeddings)
 
-                # Plot each class
-                for i, label in enumerate(unique_labels):
-                    mask = labels_subset == label
-                    color = palette[i]
+                        img_2d = res_2d[: len(img_data_subset)]
+                        text_2d = res_2d[len(img_data_subset) :]
 
-                    # Plot Image (Circle)
-                    img_scatter = plt.scatter(
-                        img_2d[mask, 0],
-                        img_2d[mask, 1],
-                        color=color,
-                        marker="o",
-                        s=60,
-                        edgecolors="k",
-                        alpha=0.9,
-                    )
+                        # Plot
+                        plt.figure("tsne_fig", figsize=(12, 8)).clf()
+                        _ = plt.figure("tsne_fig").gca()
 
-                    # Plot Text (Triangle)
-                    txt_scatter = plt.scatter(
-                        text_2d[mask, 0],
-                        text_2d[mask, 1],
-                        color=color,
-                        marker="^",
-                        s=90,
-                        edgecolors="k",
-                        alpha=0.9,
-                    )
+                        unique_labels_subset = np.unique(labels_subset)
+                        palette = plt.get_cmap("tab20").colors
 
-                    # Store both markers as a tuple for the combined legend entry
-                    legend_handles.append((img_scatter, txt_scatter))
-                    legend_labels.append(label)
+                        # Lists to store handles for the legend
+                        legend_handles = []
+                        legend_labels = []
 
-                # Combined Legend
-                plt.legend(
-                    handles=legend_handles,
-                    labels=legend_labels,
-                    title="Classes (● Image, ▲ Text)",
-                    handler_map={tuple: HandlerTuple(ndivide=None)},
-                    bbox_to_anchor=(1.05, 1),
-                    loc="upper left",
-                    ncol=2 if len(unique_labels) > 15 else 1,
-                    fontsize="small",
-                )
+                        # Plot each class
+                        for i, label in enumerate(unique_labels_subset):
+                            mask = labels_subset == label
+                            color = palette[i]
 
-                # Fixed f-string quotes for title
-                plt.title(
-                    f"{title} {' '.join(contribution.split('_'))} top{top_d} {metadata}",
-                    fontweight="bold",
-                    fontsize=16,
-                    pad=20,
-                )
-                plt.grid(True, linestyle="--", alpha=0.3)
-                plt.tight_layout()
+                            # Plot Image (Circle)
+                            img_scatter = plt.scatter(
+                                img_2d[mask, 0],
+                                img_2d[mask, 1],
+                                color=color,
+                                marker="o",
+                                s=60,
+                                edgecolors="k",
+                                alpha=0.9,
+                            )
 
-                # Save individual PNG
-                png_name = f"{file_name}_multimodal_{contribution}_top{top_d}.png"
-                plt.savefig(os.path.join(self.plots_path, png_name))
+                            # Plot Text (Triangle)
+                            txt_scatter = plt.scatter(
+                                text_2d[mask, 0],
+                                text_2d[mask, 1],
+                                color=color,
+                                marker="^",
+                                s=90,
+                                edgecolors="k",
+                                alpha=0.9,
+                            )
 
-                # Save frame to in-memory buffer for GIF
-                buf = io.BytesIO()
-                plt.savefig(buf, format="png")
-                buf.seek(0)
-                frames.append(Image.open(buf).copy())  # Copy to safely close buffer
-                buf.close()
+                            # Store both markers as a tuple for the combined legend entry
+                            legend_handles.append((img_scatter, txt_scatter))
+                            legend_labels.append(label)
 
-            # Compile the GIF for this contribution once the dimension loop ends
-            if frames:
-                gif_name = f"{file_name}_multimodal_{contribution}_ablation.gif"
-                gif_path = os.path.join(self.plots_path, gif_name)
+                        # Combined Legend
+                        plt.legend(
+                            handles=legend_handles,
+                            labels=legend_labels,
+                            title="Classes (● Image, ▲ Text)",
+                            handler_map={tuple: HandlerTuple(ndivide=None)},
+                            bbox_to_anchor=(1.05, 1),
+                            loc="upper left",
+                            ncol=2 if len(unique_labels_subset) > 15 else 1,
+                            fontsize="small",
+                        )
 
-                frames[0].save(
-                    gif_path,
-                    save_all=True,
-                    append_images=frames[1:],
-                    duration=750,
-                    loop=0,
-                )
+                        # Fixed f-string quotes for title
+                        plt.title(
+                            f"{title} {' '.join(contribution.split('_'))} top{top_d} {metadata}",
+                            fontweight="bold",
+                            fontsize=16,
+                            pad=20,
+                        )
+                        plt.grid(True, linestyle="--", alpha=0.3)
+                        plt.tight_layout()
+
+                        # Save individual PNG
+                        png_name = (
+                            f"{file_name}_multimodal_{contribution}_top{top_d}.png"
+                        )
+                        plt.savefig(os.path.join(self.plots_path, png_name))
+
+                        # Save frame to in-memory buffer for GIF
+                        buf = io.BytesIO()
+                        plt.savefig(buf, format="png")
+                        buf.seek(0)
+                        frames.append(
+                            Image.open(buf).copy()
+                        )  # Copy to safely close buffer
+                        buf.close()
+
+                    # Compile the GIF for this contribution once the dimension loop ends
+                    if frames:
+                        gif_name = f"{file_name}_multimodal_{contribution}_ablation.gif"
+                        gif_path = os.path.join(self.plots_path, gif_name)
+
+                        frames[0].save(
+                            gif_path,
+                            save_all=True,
+                            append_images=frames[1:],
+                            duration=750,
+                            loop=0,
+                        )
 
         # Close the persistent figure
         plt.close("tsne_fig")
@@ -2464,7 +2445,7 @@ class FeatureAnalyzer:
         keep_top_dimensions: Optional[Union[int, Iterable[int]]] = None,
     ) -> None:
         """
-        For each mode (I2I, I2T, T2I or T2T), plots the confusion matrix, when ablating the embeddings according to the given logic (Naive, Class_Aware),
+        For each mode (I2I, I2T, T2I or T2T), plots the confusion matrix, when ablating the embeddings according to the given logic,
         by excluding and/or keeping the top dimensions given in attributions.
 
         :param file_name: Prefix of the file name of each plot

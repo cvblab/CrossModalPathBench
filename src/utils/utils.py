@@ -393,9 +393,9 @@ def compute_overall_gain(
 
     plt.figure(figsize=(10, 8))
 
-    # 'RdBu' cmap: Red for performance drops, White for 0, Blue for performance gains
+    # 'RdBu_r' cmap: Blue for performance drops, White for 0, Red for performance gains
     im = plt.imshow(
-        gain_matrix, interpolation="nearest", cmap="RdBu", vmin=-max_abs, vmax=max_abs
+        gain_matrix, interpolation="nearest", cmap="RdBu_r", vmin=-max_abs, vmax=max_abs
     )
     plt.colorbar(im, label=cbar_label)
 
@@ -408,20 +408,23 @@ def compute_overall_gain(
     plt.ylabel("True Class")
     plt.xlabel("Predicted Class")
 
-    # Annotate delta values in each grid cell
-    for i in range(gain_matrix.shape[0]):
-        for j in range(gain_matrix.shape[1]):
-            val = gain_matrix[i, j]
+    if len(class_names) <= 15:
+        # Annotate delta values in each grid cell
+        for i in range(gain_matrix.shape[0]):
+            for j in range(gain_matrix.shape[1]):
+                val = gain_matrix[i, j]
 
-            # Switch text color to keep labels legible over dark cell backgrounds
-            color = "white" if np.abs(val) > (max_abs * 0.5) else "black"
+                # Switch text color to keep labels legible over dark cell backgrounds
+                color = "white" if np.abs(val) > (max_abs * 0.5) else "black"
 
-            if normalize:
-                text_val = f"{val:+.2f}" if val != 0 else "0.00"
-            else:
-                text_val = f"{int(val):+d}" if val != 0 else "0"
+                if normalize:
+                    text_val = f"{val:+.2f}" if val != 0 else "0.00"
+                else:
+                    text_val = f"{int(val):+d}" if val != 0 else "0"
 
-            plt.text(j, i, text_val, ha="center", va="center", color=color, fontsize=9)
+                plt.text(
+                    j, i, text_val, ha="center", va="center", color=color, fontsize=9
+                )
 
     plt.tight_layout()
     if save_path:
