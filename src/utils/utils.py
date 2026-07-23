@@ -8,6 +8,7 @@ from config.config import MODEL_DICT, HASH_DICT
 import numpy as np
 import pyvips
 import torch
+from matplotlib.patches import Rectangle
 
 from huggingface_hub import hf_hub_download, snapshot_download
 from open_clip.factory import _MODEL_CONFIGS
@@ -401,12 +402,18 @@ def compute_overall_gain(
 
     # Label Axes
     tick_marks = np.arange(len(class_names))
-    plt.xticks(tick_marks, class_names, rotation=45, ha="right")
+    plt.xticks(
+        tick_marks,
+        class_names,
+        rotation=45 if len(class_names) <= 15 else 90,
+        ha="right",
+    )
     plt.yticks(tick_marks, class_names)
 
     plt.title(title, fontsize=10, fontweight="bold", pad=15)
     plt.ylabel("True Class")
     plt.xlabel("Predicted Class")
+    ax = plt.gca()
 
     if len(class_names) <= 15:
         # Annotate delta values in each grid cell
@@ -423,8 +430,20 @@ def compute_overall_gain(
                     text_val = f"{int(val):+d}" if val != 0 else "0"
 
                 plt.text(
-                    j, i, text_val, ha="center", va="center", color=color, fontsize=9
+                    j, i, text_val, ha="center", va="center", color=color, fontsize=7
                 )
+
+    # Highlight diagonal elements with custom line-width check
+    for i in range(len(class_names)):
+        rect = Rectangle(
+            (i - 0.5, i - 0.5),  # Centered top-left of diagonal cell
+            1.0,
+            1.0,
+            fill=False,
+            edgecolor="black",
+            lw=1 if len(class_names) <= 15 else 0.5,
+        )
+        ax.add_patch(rect)
 
     plt.tight_layout()
     if save_path:
