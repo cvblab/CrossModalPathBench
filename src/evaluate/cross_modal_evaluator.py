@@ -692,9 +692,10 @@ class CrossModalEvaluator:
                 unique_labels,
                 rotation=45 if len(unique_labels) <= 15 else 90,
                 ha="right",
+                fontsize=7,
             )
             ax.set_yticks(tick_marks)
-            ax.set_yticklabels(unique_labels)
+            ax.set_yticklabels(unique_labels, fontsize=7)
 
             ax.set_title(
                 f"Confusion Matrix of {metadata} ({eval_mode})",
@@ -717,7 +718,7 @@ class CrossModalEvaluator:
                 )
                 ax.add_patch(rect)
 
-                if len(unique_labels) < 15:
+                if len(unique_labels) <= 15:
                     # Annotate values in each grid cell
                     for i in range(matrix_to_plot.shape[0]):
                         for j in range(matrix_to_plot.shape[1]):
@@ -735,7 +736,7 @@ class CrossModalEvaluator:
                                 ha="center",
                                 va="center",
                                 color="black",
-                                fontsize=9,
+                                fontsize=8,
                             )
             plt.tight_layout()
             plt.savefig(

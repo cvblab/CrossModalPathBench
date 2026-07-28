@@ -407,8 +407,9 @@ def compute_overall_gain(
         class_names,
         rotation=45 if len(class_names) <= 15 else 90,
         ha="right",
+        fontsize=7,
     )
-    plt.yticks(tick_marks, class_names)
+    plt.yticks(tick_marks, class_names, fontsize=7)
 
     plt.title(title, fontsize=10, fontweight="bold", pad=15)
     plt.ylabel("True Class")

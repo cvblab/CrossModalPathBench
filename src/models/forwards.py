@@ -2,7 +2,7 @@ import torch
 from torch import Tensor
 import numpy as np
 
-from config.config import TOKENIZER_MAX_LENGTH, MUSK_TOKENIZER_MAX_LENGTH
+from config.config import MUSK_TOKENIZER_MAX_LENGTH
 
 from musk import utils as musk_utils
 from conch.open_clip_custom import tokenize as conch_v1_tokenize
@@ -484,7 +484,7 @@ def keep_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]:
 
     return tokenizer(
         text,
-        max_length=TOKENIZER_MAX_LENGTH,
+        max_length=512,
         truncation=True,
         return_tensors="pt",
     ).to(device)
@@ -593,6 +593,8 @@ def prism_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tensor]
     :rtype: dict[str, torch.Tensor]
     """
     tokenized_text = tokenizer.tokenize([text]).to(device)
+    if tokenized_text.shape[-1] > 1023:
+        tokenized_text = tokenized_text[:, :1023]
     return {"input_ids": tokenized_text}
 
 
