@@ -1,7 +1,7 @@
 [project]
-name = "MMPathReview"
+name = "CrossModalPathBench"
 version = "0.1.0"
-description = "Code for MMPathReview"
+description = "Code for CrossModalPathBench"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -77,7 +77,11 @@ exclude = [
     "llava",
     "monkey_patch",
     "CLAM",
+    "data"
 ]
+
+[tool.codespell]
+skip = "data/*"
 
 [tool.bandit]
 exclude_dirs = [

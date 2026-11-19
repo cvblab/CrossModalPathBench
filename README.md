@@ -1,16 +1,78 @@
-# MMPathReview
-Official code repository for MMPathReview. A review of the performarce of Histopathological foundation models on three tasks:
-- Cross-modal retrieval
-- Report Generation
+# CrossModalPathBench
+Code repository for CrossModalPathBench. A benchmark of the performarce of Histopathological foundation models on the task of Cross-modal retrieval.
 
+## Reproduce results
+To reproduce the results, the ```evaluate_script.py``` expects the embeddings to be in this structure
+```
+/
+├── results
+├── pipeline
+│   ├── src
+│   ├── evaluate_script.py
+|   └── ...
+└── embeddings
+    ├── TCGA
+    │   ├── image_embeddings
+    │   │   ├── plip
+    │   │   │   └── 512x512_20x
+    │   │   ├── keep
+    │   │   │   └── 512x512_20x
+    │   │   └── ...
+    │   └── report_embeddings
+    │       ├── plip
+    │       ├── keep
+    │       └── ...
+    ├── REG2026
+    │   ├── image_embeddings
+    │   │   ├── plip
+    │   │   │   └── 512x512_20x
+    │   │   ├── keep
+    │   │   │    └── 512x512_20x
+    │   │   └── ...
+    │   └── report_embeddings
+    │       ├── plip
+    │       ├── keep
+    │       └── ...
+    └── HistAI
+        ├── image_embeddings
+        │   ├── plip
+        │   │   └── 512x512_20x
+        │   ├── keep
+        │   │   └── 512x512_20x
+        │   └── ...
+        └── report_embeddings
+            ├── plip
+            ├── keep
+            └── ...
+```
+We recommend building a docker image with the code from this repository. We also provide ```uv.lock``` file to reproduce the virtual environment. To build the docker image and map the retrieval embeddings run the following commands:
+```
+git clone https://github.com/CVBLab/CrossModalPathBench
+cd CrossModalPathBench
+docker build -t cmpathbench:1.0.0 .
+docker run -it --ipc=host -v /path/to/embeddings:/embeddings  -v /path/to/results:/results cmpathbench:1.0.0
+uv run evaluate_script.py
+```
 
 ## How to use Pipeline
-To be filled.
+To run the pipeline to obtain image and text embeddings, we recommend building the docker image
+```
+git clone https://github.com/CVBLab/CrossModalPathBench
+cd CrossModalPathBench
+docker build -t <name>:<tag> .
+```
+
+The parameters for the pipeline are passed via a ```.env``` file. Since most models are locked behind a HuggingFace token, you need to fill a env file, here we give a template at ```.env.example``` which has all the parameters the pipeline expects. Once filled (not all parameters are required and have preset defaults) run the pipeline with
+
+```
+docker run -it --ipc=host --env-file ./.env --gpus <devices> <name>:<tag>
+uv run multi_proc_pipeline.py
+```
 
 ## Models implemented
-List of available models. More to description to follow.
+List of available models.
 
-### Patch Encoder - Embedding Extraction
+### Patch Encoders
 - [x] KEEP
 - [x] PLIP
 - [x] PathCLIP
@@ -25,12 +87,12 @@ List of available models. More to description to follow.
 - [x] Prov-Gigapath
 - [x] HistGen (DINOv2 modified)
 
-### Slide Encoder - Embedding Extraction
+### Slide Encoders
 - [x] PRISM
 - [x] TITAN
 - [x] Prov-Gigapath
 
-### Text Encoder - Report embedding extraction
+### Text Encoder
 - [x] KEEP
 - [x] PLIP
 - [x] PathCLIP
@@ -46,16 +108,6 @@ List of available models. More to description to follow.
 - [x] WSI-LLaVa
 - [x] HistGen
 - [x] MedGemma 1.5 4B
-
-
-## Run with Docker
-The code can be built as a docker image and then ran, follow these steps
-```
-git clone https://github.com/CVBLab/MMPathReview
-cd MMPathReview
-docker build -t <name>:<tag> .
-docker run -it --ipc=host --gpus <devices> <name>:<tag>
-```
 
 ## How to implement your own models
 ### Basic Config
@@ -99,8 +151,8 @@ MY_MODEL_TRANSFORMS = transforms.Compose([...])
 ```
 Finally, if it is a generation model add to GEN_MODELS. If the model is a patch encoder add it PATCH_MODELS. In case it's a slide model add it to SLIDE_MODELS. If the your implemented model can also process text add to also to REPORT_MODELS.
 
-### Define Load
-At src/models/models.py in load_model
+### Define model load
+At ```src/models/models.py``` in ```load_model```
 ```python
 def load_model(model_name: str, device: str)
     ...
@@ -112,7 +164,7 @@ def load_model(model_name: str, device: str)
 ```
 
 ### Define forward
-At src/models/forwards.py define all forwards for image, text and tokenize
+At ```src/models/forwards.py```y define all forwards for image, text and tokenize
 ```python
 @torch.no_grad
 @torch.inference_mode
@@ -139,7 +191,7 @@ def my_model_tokenize(text: str, tokenizer, device: str) -> dict[str, torch.Tens
 ```
 
 ### Launch model in pipeline
-At src/pipeline/mp_pipeline.py
+At ```src/pipeline/mp_pipeline.py```
 ```python
 def get_function_references(model_name: str) -> Tuple[Callable, Callable, Callable]:
     elif model_name == "my_model"

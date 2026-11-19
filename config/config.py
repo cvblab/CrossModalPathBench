@@ -197,6 +197,22 @@ TOKENIZER_MAX_LENGTH = 2048
 WSI_LLAVA_PROMPT = "Generate a comprehensive pathology report for this slide."
 MEDGEMMA_PROMPT = "Analyze these pathology patches and given an estimated gleason score, TIMM Staging, the type of organ you see, and the amount of proliferation and differentiation."
 
+# Gemma 4 prompt for synthesizing reports
+GEMMA_4_SYSTEM_PROMPT = """You are an expert clinical pathologist.
+Your task is to review diagnostic metadata in a json-like structure, synthesize it, and write a concise,
+one-paragraph medical summary that correctly contains all the information from the metadata.
+Focus on the organ, the diagnosis, grading, and significant findings.
+Keep it objective, professional, and dense with information. Use ONLY the information available in the given metadata.
+It is very important that you DO NOT invent any details or any clinical or medical conclusions."""
+
+# We use the default sampling parameters that are recommended in the official ollama gemma 4 page:
+# https://ollama.com/library/gemma4
+GEMMA_4_GEN_PARAMS = {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+}
+
 
 # https://github.com/facebookresearch/dinov2/blob/main/dinov2/data/transforms.py
 class MaybeToTensor(transforms.ToTensor):
