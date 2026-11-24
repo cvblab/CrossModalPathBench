@@ -1,19 +1,17 @@
-from typing import Iterable, Optional, Dict, Tuple
-import os
-from pathlib import Path
 import json
+import os
+from collections.abc import Iterable
+from pathlib import Path
 
-import torch
 import faiss
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
+import torch
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.patches import Rectangle
-import scipy.stats as stats
-
-
+from scipy import stats
 from sklearn.metrics import confusion_matrix
-from torchmetrics.retrieval import RetrievalHitRate, RetrievalMRR, RetrievalMAP
+from torchmetrics.retrieval import RetrievalHitRate, RetrievalMAP, RetrievalMRR
 
 
 class CrossModalEvaluator:
@@ -23,8 +21,8 @@ class CrossModalEvaluator:
         img_labels: np.ndarray,
         text_db: np.ndarray,
         text_labels: np.ndarray,
-        plots_path: Optional[str | Path] = None,
-        export_path: Optional[str | Path] = None,
+        plots_path: str | Path | None = None,
+        export_path: str | Path | None = None,
         **kwargs,
     ):
         """
@@ -73,7 +71,6 @@ class CrossModalEvaluator:
         # Metrics dict
         self.metrics = {}
         self.per_class_metrics = {}
-        return
 
     def export_metrics(self) -> None:
         """
@@ -283,7 +280,7 @@ class CrossModalEvaluator:
         self,
         k: int | Iterable[int] = [1, 3, 5, 10],
         confidence_level: float = 0.95,
-    ) -> Dict[str, Dict[str, Tuple[float, float, float]]]:
+    ) -> dict[str, dict[str, tuple[float, float, float]]]:
         """
         Computes analytical 95% confidence intervals
 
@@ -445,23 +442,23 @@ class CrossModalEvaluator:
             # HitRate@K
             hit_metric = RetrievalHitRate(top_k=k)
 
-            res[f"R@{k}"] = hit_metric(
-                preds_flat, targets_flat, indexes=query_groups
-            ).item()
+            res[f"R@{k}"] = round(
+                hit_metric(preds_flat, targets_flat, indexes=query_groups).item(), 3
+            )
 
             # mAP@K
             map_metric = RetrievalMAP(top_k=k)
 
-            res[f"mAP@{k}"] = map_metric(
-                preds_flat, targets_flat, indexes=query_groups
-            ).item()
+            res[f"mAP@{k}"] = round(
+                map_metric(preds_flat, targets_flat, indexes=query_groups).item(), 3
+            )
 
             # MRR@K
             mrr_metric = RetrievalMRR(top_k=k)
 
-            res[f"MRR@{k}"] = mrr_metric(
-                preds_flat, targets_flat, indexes=query_groups
-            ).item()
+            res[f"MRR@{k}"] = round(
+                mrr_metric(preds_flat, targets_flat, indexes=query_groups).item(), 3
+            )
 
         return res
 
@@ -750,7 +747,9 @@ class CrossModalEvaluator:
                 # Highest similarity: Last k elements, reversed so the absolute highest is first
                 highest_args = sorted_args[-k:][::-1]
 
-                def _extract_info(args_array):
+                def _extract_info(
+                    args_array, category_q_indices, top1_indices, top1_distances
+                ):
                     return [
                         {
                             "query_idx": int(category_q_indices[idx]),
@@ -762,15 +761,19 @@ class CrossModalEvaluator:
                         for idx in args_array
                     ]
 
-                mode_results[status]["highest_similarity"] = _extract_info(highest_args)
-                mode_results[status]["lowest_similarity"] = _extract_info(lowest_args)
+                mode_results[status]["highest_similarity"] = _extract_info(
+                    highest_args, category_q_indices, top1_indices, top1_distances
+                )
+                mode_results[status]["lowest_similarity"] = _extract_info(
+                    lowest_args, category_q_indices, top1_indices, top1_distances
+                )
 
             results[mode] = mode_results
 
         return results
 
     def plot_retrieval_metrics(
-        self, file_name: str = "retrieval_metrics_", title_suffix: Optional[str] = ""
+        self, file_name: str = "retrieval_metrics_", title_suffix: str | None = ""
     ) -> None:
         """
         Plots a bar plot of the retrieval metrics: Recall@K, mAP and MRR
@@ -788,7 +791,7 @@ class CrossModalEvaluator:
         modes = list(self.metrics.keys())
 
         # Get the 6 metrics
-        recall_keys = [k for k in self.metrics[modes[0]].keys() if k.startswith("R@")]
+        recall_keys = [k for k in self.metrics[modes[0]] if k.startswith("R@")]
         recall_keys.sort(key=lambda x: int(x.split("@")[1]))
         recall_keys += ["mAP@10", "MRR@10"]
 
@@ -845,13 +848,12 @@ class CrossModalEvaluator:
         plt.tight_layout()
         plt.savefig(os.path.join(self.plots_path, file_name + ".png"), dpi=300)
         plt.close()
-        return
 
     @staticmethod
     def plot_compared_retrieval_metrics(
         compared_metrics_dict: dict[str, dict[str, dict[str, float]]],
         save_path: str,
-        title_suffix: Optional[str] = "",
+        title_suffix: str | None = "",
     ) -> None:
         """
         Plots a bar plot of the retrieval metrics: Recall@K, mAP and MRR. Comparing each one to other models
@@ -901,9 +903,7 @@ class CrossModalEvaluator:
         for mode in modes:
             # Get the metrics dynamically
             metric_keys = [
-                k
-                for k in compared_metrics_dict[models[0]][mode].keys()
-                if k.startswith("R@")
+                k for k in compared_metrics_dict[models[0]][mode] if k.startswith("R@")
             ]
             metric_keys.sort(key=lambda x: int(x.split("@")[1]))
             metric_keys += ["mAP", "MRR"]
@@ -987,8 +987,8 @@ class CrossModalEvaluator:
     @staticmethod
     def plot_ablated_metrics(
         ablated_metrics_dict: dict[str, dict],
-        save_path: Optional[str] = "ablated_metrics_",
-        title_metadata: Optional[str] = "",
+        save_path: str | None = "ablated_metrics_",
+        title_metadata: str | None = "",
     ) -> None:
         """
         Plots all metrics (R@1, R@3, R@5, R@10, mAP, MRR) grouped by ablated experiment.
@@ -1087,8 +1087,6 @@ class CrossModalEvaluator:
             plt.savefig(f"{save_path}_{mode}.png", dpi=300)
             plt.close()
 
-        return
-
     def _compute_confusion_matrix(self, eval_mode):
         """
         Computes confusion matrix
@@ -1129,8 +1127,8 @@ class CrossModalEvaluator:
     def plot_confusion_matrix(
         self,
         file_name: str,
-        metadata: Optional[str] = "",
-        normalize: Optional[bool] = True,
+        metadata: str | None = "",
+        normalize: bool | None = True,
     ) -> None:
         """
         Computes the confusion matrix for a specific search direction and optionally plots it.

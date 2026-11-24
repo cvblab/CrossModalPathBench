@@ -1,16 +1,15 @@
+import logging
+import os
+import sys
+
+import numpy as np
 import pandas as pd
+from tqdm import tqdm
 
 from src.evaluate.cross_modal_evaluator import CrossModalEvaluator
 
-import os
-import numpy as np
-from tqdm import tqdm
-import logging
-import sys
-
-
 EMBEDDINGS_ROOT_PATH = "/embeddings"
-RESULTS_PATH = "./results"
+RESULTS_PATH = "/results"
 
 tcga_df = pd.read_csv("./data/tcga_reports_labels.csv", index_col=0)
 reg_df = pd.read_csv("./data/reg2026_reports_labels.csv", index_col=0)
@@ -46,7 +45,7 @@ def load_embs(model, subtype: bool):
             continue
 
         # If evaluation is at organ-level, we load all of them
-        if not subtype:
+        if not subtype or tcga_df.loc[path[:-4]]["used_in_benchmark"]:
             tcga_img_embeddings.append(
                 np.load(
                     os.path.join(
@@ -64,29 +63,7 @@ def load_embs(model, subtype: bool):
                     os.path.join(
                         EMBEDDINGS_ROOT_PATH, "TCGA", "report_embeddings", model, path
                     )
-                ).squeeze(0)
-            )
-
-        # If evaluation is at subtype-level, filter those subtypes with low examples
-        elif tcga_df.loc[path[:-4]]["used_in_benchmark"]:
-            tcga_img_embeddings.append(
-                np.load(
-                    os.path.join(
-                        EMBEDDINGS_ROOT_PATH,
-                        "TCGA",
-                        "image_embeddings",
-                        model,
-                        "512x512_20x",
-                        path,
-                    )
                 )
-            )
-            tcga_text_embeddings.append(
-                np.load(
-                    os.path.join(
-                        EMBEDDINGS_ROOT_PATH, "TCGA", "report_embeddings", model, path
-                    )
-                ).squeeze(0)
             )
 
     tcga_img_embeddings = np.stack(tcga_img_embeddings)
@@ -126,7 +103,7 @@ def load_embs(model, subtype: bool):
             continue
 
         # If evaluation is at organ-level, we load all of them
-        if not subtype:
+        if not subtype or reg_df.loc[path[:-4]]["used_in_benchmark"]:
             reg_img_embeddings.append(
                 np.load(
                     os.path.join(
@@ -148,33 +125,7 @@ def load_embs(model, subtype: bool):
                         model,
                         path,
                     )
-                ).squeeze(0)
-            )
-
-        # If evaluation is at subtype-level, filter those subtypes with low examples
-        elif reg_df.loc[path[:-4]]["used_in_benchmark"]:
-            reg_img_embeddings.append(
-                np.load(
-                    os.path.join(
-                        EMBEDDINGS_ROOT_PATH,
-                        "REG2026",
-                        "image_embeddings",
-                        model,
-                        "512x512_20x",
-                        path,
-                    )
                 )
-            )
-            reg_text_embeddings.append(
-                np.load(
-                    os.path.join(
-                        EMBEDDINGS_ROOT_PATH,
-                        "REG2026",
-                        "report_embeddings",
-                        model,
-                        path,
-                    )
-                ).squeeze(0)
             )
 
     reg_img_embeddings = np.stack(reg_img_embeddings)
@@ -214,7 +165,7 @@ def load_embs(model, subtype: bool):
             continue
 
         # If evaluation is at organ-level, we load all of them
-        if not subtype:
+        if not subtype or histai_df.loc[clean_path]["used_in_benchmark"]:
             histai_img_embeddings.append(
                 np.load(
                     os.path.join(
@@ -236,33 +187,7 @@ def load_embs(model, subtype: bool):
                         model,
                         text_path,
                     )
-                ).squeeze(0)
-            )
-
-        # If evaluation is at subtype-level, filter those subtypes with low examples
-        elif histai_df.loc[clean_path]["used_in_benchmark"]:
-            histai_img_embeddings.append(
-                np.load(
-                    os.path.join(
-                        EMBEDDINGS_ROOT_PATH,
-                        "HistAI",
-                        "image_embeddings",
-                        model,
-                        "512x512_20x",
-                        path,
-                    )
                 )
-            )
-            histai_text_embeddings.append(
-                np.load(
-                    os.path.join(
-                        EMBEDDINGS_ROOT_PATH,
-                        "HistAI",
-                        "report_embeddings",
-                        model,
-                        text_path,
-                    )
-                ).squeeze(0)
             )
 
     histai_img_embeddings = np.stack(histai_img_embeddings)
@@ -487,11 +412,11 @@ for model in [
         evaluator.evaluate_all()
         evaluator.evaluate_per_class()
         evaluator.compute_analytical_ci()
-        logging.info(f"Metrics Evaluated TCGA {model}")
-        logging.info(f"Metrics {model} TCGA - {evaluator.metrics}")
+        metrics_logger.info(f"Metrics Evaluated TCGA {model}")
+        metrics_logger.info(f"Metrics {model} TCGA - {evaluator.metrics}")
 
         evaluator.export_metrics()
-        logging.info(f"Metrics Exported TCGA {model}")
+        metrics_logger.info(f"Metrics Exported TCGA {model}")
 
         evaluator.plot_retrieval_metrics(
             file_name=f"Recall_Metrics_{model}_{metadata}_",
@@ -518,11 +443,11 @@ for model in [
         evaluator.evaluate_per_class()
         evaluator.compute_analytical_ci()
 
-        logging.info(f"Metrics Evaluated REG2026 {model}")
-        logging.info(f"Metrics {model} REG2026 - {evaluator.metrics}")
+        metrics_logger.info(f"Metrics Evaluated REG2026 {model}")
+        metrics_logger.info(f"Metrics {model} REG2026 - {evaluator.metrics}")
 
         evaluator.export_metrics()
-        logging.info(f"Metrics Exported REG2026 {model}")
+        metrics_logger.info(f"Metrics Exported REG2026 {model}")
 
         evaluator.plot_retrieval_metrics(
             file_name=f"Recall_Metrics_{model}_{metadata}_",
@@ -548,11 +473,11 @@ for model in [
         evaluator.evaluate_all()
         evaluator.evaluate_per_class()
         evaluator.compute_analytical_ci()
-        logging.info(f"Metrics Evaluated HistAI {model}")
-        logging.info(f"Metrics {model} HistAI - {evaluator.metrics}")
+        metrics_logger.info(f"Metrics Evaluated HistAI {model}")
+        metrics_logger.info(f"Metrics {model} HistAI - {evaluator.metrics}")
 
         evaluator.export_metrics()
-        logging.info(f"Metrics Exported HistAI {model}")
+        metrics_logger.info(f"Metrics Exported HistAI {model}")
 
         evaluator.plot_retrieval_metrics(
             file_name=f"Recall_Metrics_{model}_{metadata}_",
@@ -564,4 +489,4 @@ for model in [
             metadata=f"{model.upper()} (HistAI - {metadata})",
             normalize=True,
         )
-logging.info("ALL DONE")
+metrics_logger.info("ALL DONE")

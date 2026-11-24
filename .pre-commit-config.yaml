@@ -13,11 +13,11 @@ repos:
     -   id: requirements-txt-fixer
     -   id: trailing-whitespace
 -   repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.11.6
+    rev: 0.13.9
     hooks:
       - id: uv-lock
 -   repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.5
+    rev: v0.17.5
     hooks:
       - id: ruff-check
         types_or: [ python, pyi ]
@@ -37,7 +37,7 @@ repos:
         args: ["-w"]
         additional_dependencies:
           - tomli
-
+        exclude: ^data/
 -   repo: https://github.com/commitizen-tools/commitizen
     rev: v4.13.8
     hooks:
