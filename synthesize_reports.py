@@ -1,11 +1,11 @@
-import json
 import argparse
+import json
 
-from config.config import GEMMA_4_SYSTEM_PROMPT, GEMMA_4_GEN_PARAMS
-
-from tqdm import tqdm
-import pandas as pd
 import ollama
+import pandas as pd
+from tqdm import tqdm
+
+from config.config import GEMMA_4_GEN_PARAMS, GEMMA_4_SYSTEM_PROMPT
 
 parser = argparse.ArgumentParser(
     description="Generate and save clinical summaries using Ollama."
@@ -15,6 +15,13 @@ parser.add_argument(
     type=str,
     default=".",
     help="Path where the output CSV file will be saved.",
+)
+
+parser.add_argument(
+    "--metadata",
+    type=str,
+    required=True,
+    help="Path to the metadata.",
 )
 args = parser.parse_args()
 
@@ -35,8 +42,8 @@ def synthesize_reg2026_report(chain_of_thought_data):
             prompt=prompt,
             options=GEMMA_4_GEN_PARAMS,
         )
-    except Exception as e:
-        return f"Error when generating: {str(e)}"
+    except Exception as e:  # noqa: BLE001
+        return f"Error when generating: {e}"
 
     return response["response"].strip()
 
@@ -63,14 +70,14 @@ def synthesize_histai_report(case_dict):
             options=GEMMA_4_GEN_PARAMS,
         )
         return response["response"].strip()
-    except Exception as e:
-        return f"Error when generating: {str(e)}"
+    except Exception as e:  # noqa: BLE001
+        return f"Error when generating: {e}"
 
 
-def generate_reg2026_reports(save_path: str):
+def generate_reg2026_reports(metadata_path: str, save_path: str):
 
-    # Open metadata
-    with open("./reg2026_train_CoT_v01.json") as f:
+    # Open metadata (reg2026_train_CoT_v01.json)
+    with open(metadata_path) as f:
         metadata = json.load(f)
 
     data = {"slide_id": [], "report": []}
@@ -84,9 +91,8 @@ def generate_reg2026_reports(save_path: str):
         try:
             # Sometimes Gemma 4 outputs this start, we remove it manually
             data["report"].append(report.split("**Pathology Summary:**")[-1])
-        except Exception as e:
-            print(e)
-            data["report"].append(report)
+        except Exception as e:  # noqa: BLE001
+            print(f"Error when synthesizing report {e}")
 
         if (idx + 1) % 25 == 0:
             df = pd.DataFrame(data=data)
@@ -94,13 +100,12 @@ def generate_reg2026_reports(save_path: str):
 
     df = pd.DataFrame(data=data)
     df.to_csv(f"{save_path}/reg2026_reports_gemma4.csv", index=False)
-    return
 
 
-def generate_histai_reports(save_path: str):
+def generate_histai_reports(metadata_path: str, save_path: str):
 
-    # Open metadata
-    with open("./HistAI_metadata.json") as f:
+    # Open metadata ("./HistAI_metadata.json")
+    with open(metadata_path) as f:
         metadata = json.load(f)
 
     # Filter and select only specific subsets
@@ -122,9 +127,8 @@ def generate_histai_reports(save_path: str):
         try:
             # Sometimes Gemma 4 outputs this start, we remove it manually
             data["report"].append(report.split("**Pathology Summary:**")[-1])
-        except Exception as e:
-            print(e)
-            data["report"].append(report)
+        except Exception as e:  # noqa: BLE001
+            print(f"Error when synthesizing report {e}")
 
         if (idx + 1) % 25 == 0:
             df = pd.DataFrame(data=data)
@@ -132,8 +136,7 @@ def generate_histai_reports(save_path: str):
 
     df = pd.DataFrame(data=data)
     df.to_csv(f"{save_path}/histai_reports_gemma4.csv", index=False)
-    return
 
 
-# generate_reg2026_reports(args.save_path)
-# generate_histai_reports(args.save_path)
+# generate_reg2026_reports(args.metadata, args.save_path)
+# generate_histai_reports(args.metadata, args.save_path)

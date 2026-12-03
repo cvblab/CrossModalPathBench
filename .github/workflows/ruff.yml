@@ -14,14 +14,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Running ruff code check and fix
-        uses: astral-sh/ruff-action@v4
+        uses: astral-sh/ruff-action@v4.1.0
         continue-on-error: true
         with:
           src: "./src"
           args: "check --fix"
 
       - name: Running ruff code format
-        uses: astral-sh/ruff-action@v4
+        uses: astral-sh/ruff-action@v4.1.0
         continue-on-error: true
         with:
           src: "./src"

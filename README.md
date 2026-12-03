@@ -2,11 +2,12 @@
 Code repository for CrossModalPathBench. A benchmark of the performarce of Histopathological foundation models on the task of Cross-modal retrieval.
 
 ## Reproduce results
-To reproduce the results, the ```evaluate_script.py``` expects the embeddings to be in this structure
+To reproduce the results, we provide a script ```evaluate_script.py``` ready for reproduction, the script expects the embeddings to be in this structure
 ```
 /
 ├── results
 ├── pipeline
+│   ├── data
 │   ├── src
 │   ├── evaluate_script.py
 |   └── ...
@@ -54,7 +55,9 @@ docker run -it --ipc=host -v /path/to/embeddings:/embeddings  -v /path/to/result
 uv run evaluate_script.py
 ```
 
-## How to use Pipeline
+## Report Synthesization
+For the benchmark, we synthesized reports from REG2026 metadata and HistAI metadata, the resulting reports are at ```/data```. In order to reproduce the resulting reports we give ```synthesize_reports.py``` to reproduce the steps. You will need the REG2026 CoT and HistAI metadata for that, we will not give those files, as you will have to sign up for access in their respective repositories or webpages.
+## How to use Pipeline (for lab use)
 To run the pipeline to obtain image and text embeddings, we recommend building the docker image
 ```
 git clone https://github.com/CVBLab/CrossModalPathBench

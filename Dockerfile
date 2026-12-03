@@ -2,7 +2,7 @@
 FROM nvcr.io/nvidia/pytorch:25.11-py3
 
 # Install uv
-COPY --from=ghcr.io/astral-sh/uv:0.10.9 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.12 /uv /uvx /bin/
 
 # Set environment variables
 ENV UV_SYSTEM_PYTHON=1 \
@@ -14,7 +14,7 @@ ENV UV_SYSTEM_PYTHON=1 \
 RUN apt update
 
 # Transformers works with safetensors, and needs git lfs to download weights
-RUN apt install git-lfs
+RUN apt install git-lfs -y
 RUN git lfs install
 
 # Pyvips dependencies
@@ -23,7 +23,7 @@ RUN apt install libvips libvips-tools libvips-dev libopenslide-dev -y
 # Where the code goes
 WORKDIR /pipeline
 
-# Copy only dependency files first to leverage Docker caching
+# Copy only dependency files
 COPY pyproject.toml uv.lock ./
 
 # Install project dependencies
